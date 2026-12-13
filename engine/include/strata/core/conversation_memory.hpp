@@ -126,14 +126,18 @@ std::optional<HostMemoryReading> sample_host_memory();
 std::optional<uint64_t> available_host_bytes();
 
 /// #3493: the conversation cache budget (MiB) --serve uses when --conversation-cache-mib was not given, from the RAM that is available
-/// once the model is loaded: 40% of what is left above the parking floor, at most 8192 (four 100K-token agent conversations were
-/// parked in 8 GiB in the report), in steps of 256, and 0 (off) when less than 1024 would be left to give.  Unknown telemetry: 0.
+/// once the model is loaded: 60% of what is left above the parking floor, at most 12288, in steps of 256, and 0 (off) when less than
+/// 1024 would be left to give.  Unknown telemetry: 0.
+/// v7: was 40% / 8192.  On a 64 GB RTX 4090 host with a 1M-context session (~15 GiB available after the load, 8 GiB floor) 40% gave
+/// 2816 MiB, less than one 189K-token coding session (2773 MiB) plus one side request: the main session went to the SSD tier at once.
+/// The physical-RAM gate (the floor) still decides every park, and the host K/V of the live session now evicts parked conversations
+/// before it is refused (conversation_growth_admit with evict_one), so a larger cache never costs the live session its 1M context.
 inline int64_t auto_conversation_cache_mib(std::optional<uint64_t> available, int64_t min_free_mib) {
     if (!available) return 0;
     const int64_t usable = (int64_t) (*available >> 20) - min_free_mib;
     if (usable <= 0) return 0;
-    int64_t mib = usable * 2 / 5;
-    if (mib > 8192) mib = 8192;
+    int64_t mib = usable * 3 / 5;
+    if (mib > 12288) mib = 12288;
     mib -= mib % 256;
     return mib >= 1024 ? mib : 0;
 }
@@ -158,6 +162,20 @@ bool conversation_growth_admit(int64_t& target, int64_t minimum, Sample sample, 
     }
     reclaim();
     return conversation_memory_admit(sample(), peak(minimum), reserve);
+}
+
+/// The same, and then, while the minimum step is still refused, `evict_one()` gives back one parked conversation at a time (true:
+/// one went, its memory is back; false: none can go) and the reading is taken again.  The live session's K/V comes before any parked
+/// copy: without this a 1M-context session was refused its next host K/V step while the conversation cache held the RAM it needed.
+/// Bounded by evict_one (the cache's slots).
+template<class Sample, class Peak, class Reclaim, class Evict>
+bool conversation_growth_admit(int64_t& target, int64_t minimum, Sample sample, Peak peak, Reclaim reclaim, Evict evict_one) {
+    if (conversation_growth_admit(target, minimum, sample, peak, reclaim)) return true;
+    constexpr uint64_t reserve = 2560ull << 20;
+    target = minimum;
+    while (evict_one())
+        if (conversation_memory_admit(sample(), peak(minimum), reserve)) return true;
+    return false;
 }
 
 /// #5697: the physical-RAM gate's eviction loop (generate.cpp, park_source).  `admit()` samples the memory reading and

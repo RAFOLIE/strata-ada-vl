@@ -23,12 +23,12 @@ int main() {
     // the sizes at the cache sizes the automatic rule gives (free RAM after the model is loaded, floor 2560 MiB)
     struct Row { uint64_t free_gib; int64_t cache; size_t seg, ready; };
     const Row rows[] = {
-        {4, 0, 0, 0},         // under ~5 GiB free: the cache is off, so no pool
-        {8, 2048, 512, 1},    // a 16 GB machine with ~8 GiB free
-        {12, 3840, 960, 2},
-        {20, 7168, 1792, 4},  // a 32 GB machine with ~20 GiB free
-        {40, 8192, 2048, 4},  // a 64 GB machine with 40 GiB or more free
-        {200, 8192, 2048, 4}, // a big server: the cache cap is 8 GiB, so the pools stay at 2 GiB and 4
+        {4, 0, 0, 0},          // under ~5 GiB free: the cache is off, so no pool
+        {8, 3328, 832, 2},     // a 16 GB machine with ~8 GiB free (60% of 5.5 GiB)
+        {12, 5632, 1408, 4},   // 60% of 9.5 GiB
+        {20, 10752, 2048, 4},  // a 32 GB machine with ~20 GiB free (60% of 17.5 GiB)
+        {40, 12288, 2048, 4},  // a 64 GB machine with 40 GiB or more free (12 GiB cap)
+        {200, 12288, 2048, 4}, // a big server: the cache cap is 12 GiB, so the pools stay at 2 GiB and 4
     };
     for (const Row& r : rows) {
         const int64_t cache = auto_conversation_cache_mib(r.free_gib * GiB, 2560);

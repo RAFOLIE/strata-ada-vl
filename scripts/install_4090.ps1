@@ -109,7 +109,8 @@ foreach ($prop in @("args", "args_written")) {
     }
 }
 
-$cfg | ConvertTo-Json -Depth 12 | Set-Content -Encoding UTF8 $ConfigPath
+$jsonOut = ($cfg | ConvertTo-Json -Depth 12) + "`n"
+[System.IO.File]::WriteAllText($ConfigPath, $jsonOut, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "[OK] Deployed RTX 4090 custom engine to: $dstDir" -ForegroundColor Green
 Write-Host "[OK] Updated config: $ConfigPath" -ForegroundColor Green

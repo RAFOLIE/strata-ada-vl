@@ -143,6 +143,85 @@ int main() {
         check(small.live_requested() == 0, "all pooled bytes given back");
         segment_pool_uninstall_for_test();
     }
+    // v7 M2 regression: 178K-token QSA layer geometry (k/v ~87 MiB multi-segment, scales ~2.7 MiB, pooled 713 KiB >= 512 KiB)
+    // on a 64 MiB pool (hits + misses; real WindowsSegmentPoolOs on _WIN32) + CoW prefix share + truncate + partial-page append
+    {
+        SegmentPoolOs& real_or_fake =
+#ifdef _WIN32
+            segment_pool_os();
+#else
+            os;
+#endif
+        SegmentPool p178(real_or_fake, 64 * MiB);
+        check(p178.active() && segment_pool_install(&p178), "178K regression pool installed");
+        {
+            constexpr size_t tokens = 178213;
+            constexpr size_t cells = ((tokens + 63) / 64) * 64;   // 178240
+            const size_t part_sizes[5] = {
+                cells * 512,                     // k: 91,258,880 B (5x16 MiB + 7 MiB)
+                cells * 512,                     // v: 91,258,880 B
+                cells * 16,                      // k_scale: 2,851,840 B
+                cells * 16,                      // v_scale: 2,851,840 B
+                (tokens / 128 + 1) * 128 * 4,    // pooled: 713,216 B (>= 512 KiB pool threshold)
+            };
+            std::vector<ConversationBuffer> donor(5);
+            for (size_t i = 0; i < 5; ++i) {
+                if (i < 4) donor[i].resize_for_overwrite(part_sizes[i]);
+                else donor[i].resize(part_sizes[i]);
+                size_t visited = 0;
+                check(donor[i].visit(0, part_sizes[i], [&](uint8_t* ptr, size_t n, size_t at) {
+                    check(ptr != nullptr, "178K park span pointer is non-null");
+                    std::memset(ptr, int(0x20 + i), n);
+                    if (at == 0 && n > 0) ptr[0] = uint8_t(0xA0 + i);
+                    visited += n;
+                    return true;
+                }) && visited == part_sizes[i], "178K donor populated across pool + heap fallback");
+            }
+            check(p178.hits() > 0 && p178.misses() > 0, "178K layer exercises both pool hits and heap fallback");
+            // CoW share + truncate at 174,199 tokens (non-page/non-segment aligned) + append to 178,240 cells
+            constexpr size_t unchanged = 174199;
+            constexpr size_t whole_cells = (unchanged / 64) * 64;
+            const size_t keeps[5] = {
+                whole_cells * 512,
+                whole_cells * 512,
+                whole_cells * 16,
+                whole_cells * 16,
+                (unchanged / 128) * 128 * 4,
+            };
+            std::vector<ConversationBuffer> child(5);
+            for (size_t i = 0; i < 5; ++i) {
+                child[i] = donor[i].share_cow();
+                const size_t peak = child[i].allocation_peak_after_truncate(keeps[i], part_sizes[i]);
+                child[i].truncate_shared_prefix(keeps[i]);
+                if (i < 4) child[i].resize_for_overwrite(part_sizes[i]);
+                else child[i].resize(part_sizes[i]);
+                check(child[i].bytes() <= peak, "178K CoW truncate + append fits allocation_peak_after_truncate");
+                check(child[i].visit(keeps[i], part_sizes[i] - keeps[i], [&](uint8_t* ptr, size_t n, size_t) {
+                    check(ptr != nullptr, "178K CoW tail pointer is non-null");
+                    std::memset(ptr, int(0x60 + i), n);
+                    return true;
+                }), "178K CoW tail written uniquely");
+                uint8_t d0 = 0, dtail = 0, c0 = 0, cpre = 0, ctail = 0;
+                check(donor[i].read(&d0, 0, 1) && d0 == uint8_t(0xA0 + i) &&
+                      donor[i].read(&dtail, keeps[i], 1) && dtail == uint8_t(0x20 + i),
+                      "178K donor prefix and tail remain untouched");
+                check(child[i].read(&c0, 0, 1) && c0 == uint8_t(0xA0 + i) &&
+                      child[i].read(&cpre, keeps[i] - 1, 1) && cpre == uint8_t(0x20 + i) &&
+                      child[i].read(&ctail, keeps[i], 1) && ctail == uint8_t(0x60 + i),
+                      "178K CoW child sees shared prefix + unique tail");
+            }
+            donor.clear();   // evict donor while child lives
+            for (size_t i = 0; i < 5; ++i) {
+                uint8_t c0 = 0, ctail = 0;
+                check(!child[i].has_shared_segments() &&
+                      child[i].read(&c0, 0, 1) && c0 == uint8_t(0xA0 + i) &&
+                      child[i].read(&ctail, keeps[i], 1) && ctail == uint8_t(0x60 + i),
+                      "178K CoW child stays intact after donor is destroyed");
+            }
+        }
+        check(p178.live_requested() == 0, "178K regression pool returned all bytes");
+        segment_pool_uninstall_for_test();
+    }
     std::printf("conversation_buffer_pool_test: %d checks passed\n", checks);
     return 0;
 }

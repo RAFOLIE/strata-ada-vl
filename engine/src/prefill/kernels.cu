@@ -3037,11 +3037,13 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
-// resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
+// resident (table >= 0), and the host copy and the prompt path's staging pool (identity layout, or compact window
+// starting at logical page `stage_page0`) when given.
 __global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage STRATA_KVF8_PARAM(fp8)) {
+                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage,
+                                 int64_t stage_page0 STRATA_KVF8_PARAM(fp8)) {
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
@@ -3051,11 +3053,12 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     const int64_t page = table[pos / page_size];
     const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
     const int64_t row_id = ((pos / page_size) * 2 + kvh) * page_size + pos % page_size;
+    const int64_t row_stage = (((pos / page_size) - stage_page0) * 2 + kvh) * page_size + pos % page_size;
     if (k_pool != nullptr) {
         const uint16_t h = hf(x);
         if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
         if (host.k_pool != nullptr) (is_v ? host.v_pool : host.k_pool)[row_id * 256 + d] = h;
-        if (stage.k_pool != nullptr) (is_v ? stage.v_pool : stage.k_pool)[row_id * 256 + d] = h;
+        if (stage.k_pool != nullptr) (is_v ? stage.v_pool : stage.k_pool)[row_stage * 256 + d] = h;
         return;
     }
     float a = fabsf(x);
@@ -3080,8 +3083,8 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
         if (threadIdx.x == 0) strata::kernels::kv_host_scales(host, is_v)[row_id * 4 + g] = sb;
     }
     if (stage.k_q != nullptr) {
-        (is_v ? stage.v_q : stage.k_q)[row_id * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? stage.v_scale : stage.k_scale)[row_id * 4 + g] = sb;
+        (is_v ? stage.v_q : stage.k_q)[row_stage * 256 + d] = (int8_t) q;
+        if (threadIdx.x == 0) (is_v ? stage.v_scale : stage.k_scale)[row_stage * 4 + g] = sb;
     }
 }
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
@@ -3483,11 +3486,13 @@ __global__ void __launch_bounds__(256) bf16_dot_rows_kernel(const uint16_t* __re
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage) {
+               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage,
+               int64_t stage_page0) {
     if (T <= 0) return;
     kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{} STRATA_KVF8_ARG);
+        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{},
+        stage_page0 STRATA_KVF8_ARG);
     check("kv_append");
 }
 void set_act_f16(bool on) {

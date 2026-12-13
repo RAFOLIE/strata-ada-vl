@@ -557,26 +557,37 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
 
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
                                          const SessionState& ss, const ModelGeometry& g,
-                                         const QsaState* draft, size_t& bytes, std::string& error) {
+                                         const QsaState* draft, size_t& bytes, std::string& error,
+                                         size_t* already_resident) {
+    if (already_resident) *already_resident = 0;
     if (!conversation_snapshot_bytes(view, ss, g, draft, bytes, error)) return false;
     if (reuse.kv.empty()) return true;
     const size_t layers = owned_qsa(ss) + (draft ? 1 : 0);
     if (reuse.kv.size() != layers || reuse.unchanged_tokens < 0 ||
         reuse.unchanged_tokens > reuse.captured_tokens || reuse.unchanged_tokens > int64_t(view.ids.size()))
         return fail(error, "invalid retained K/V prefix");
+    size_t resident = 0;
     for (size_t i = 0; i < layers; ++i) {
         const bool index = i < owned_qsa(ss);
         const auto& st = index ? owned(ss, i) : *draft;
         if (!conversation_kv_validate(reuse.kv[i], st, g, reuse.captured_tokens, index, error)) return false;
         const size_t fresh = conversation_kv_bytes(st, g, int64_t(view.ids.size()), index);
-        size_t retained = 0;
-        if (!conversation_kv_capture_bytes(reuse.kv[i], st, g, int64_t(view.ids.size()), index, retained, error)) return false;
+        size_t retained = 0, layer_shared = 0;
+        const int64_t unchanged_i = index ? reuse.unchanged_tokens : std::max<int64_t>(0, reuse.unchanged_tokens - 1);
+        if (!conversation_kv_capture_bytes(reuse.kv[i], st, g, int64_t(view.ids.size()), index, retained, error,
+                                           unchanged_i, &layer_shared)) return false;
         bytes -= fresh;
         if (!add(bytes, retained)) return fail(error, "retained K/V allocation overflow");
+        if (already_resident) {
+            const size_t held_layer = (reuse.cow_shared && reuse.kv[i].has_shared_segments())
+                ? layer_shared : reuse.kv[i].bytes();
+            if (!add(resident, held_layer)) resident = SIZE_MAX;
+        }
     }
     size_t directory = 0;
     if (!product(directory, {reuse.kv.capacity() - layers, sizeof(ConversationKv)}) || !add(bytes, directory))
         return fail(error, "retained K/V directory overflow");
+    if (already_resident) *already_resident = resident;
     return true;
 }
 

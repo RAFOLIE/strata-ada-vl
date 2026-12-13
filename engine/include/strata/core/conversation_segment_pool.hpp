@@ -28,6 +28,23 @@
 #if defined(__linux__)
 #include <cerrno>
 #include <sys/mman.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+#ifdef small
+#undef small
+#endif
 #endif
 
 namespace strata::core {
@@ -80,6 +97,53 @@ public:
     void release(void* p, size_t n) override { ::madvise(p, n, MADV_DONTNEED); }
 };
 inline SegmentPoolOs& segment_pool_os() { static LinuxSegmentPoolOs os; return os; }
+#elif defined(_WIN32)
+class WindowsSegmentPoolOs final : public SegmentPoolOs {
+public:
+    void* reserve(size_t bytes) override {
+        constexpr size_t huge = size_t(2) << 20;
+        if (bytes == 0 || bytes % huge != 0 || bytes > SIZE_MAX - huge) return nullptr;
+        void* raw = ::VirtualAlloc(nullptr, bytes + huge, MEM_RESERVE, PAGE_READWRITE);
+        if (raw == nullptr) return nullptr;
+        const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + huge - 1) & ~(uintptr_t(huge) - 1);
+        void* p = reinterpret_cast<void*>(aligned);
+        std::lock_guard<std::mutex> lk(mu_);
+        raw_.push_back({p, raw});
+        return p;
+    }
+    void unreserve(void* base, size_t) override {
+        void* raw = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0; i < raw_.size(); ++i) {
+                if (raw_[i].first == base) {
+                    raw = raw_[i].second;
+                    raw_.erase(raw_.begin() + (std::ptrdiff_t) i);
+                    break;
+                }
+            }
+        }
+        if (raw != nullptr) (void) ::VirtualFree(raw, 0, MEM_RELEASE);
+    }
+    bool commit(void* p, size_t n) override {
+        return n == 0 || ::VirtualAlloc(p, n, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+    }
+    bool populate(void* p, size_t n) override {
+        if (n == 0) return true;
+        if (::VirtualAlloc(p, n, MEM_COMMIT, PAGE_READWRITE) == nullptr) return false;
+        uint8_t* b = static_cast<uint8_t*>(p);
+        for (size_t o = 0; o < n; o += 4096)
+            (void) ::InterlockedOr(reinterpret_cast<volatile LONG*>(b + o), 0);
+        return true;
+    }
+    void release(void* p, size_t n) override {
+        if (n > 0) (void) ::VirtualFree(p, n, MEM_DECOMMIT);
+    }
+private:
+    std::mutex mu_;
+    std::vector<std::pair<void*, void*>> raw_;
+};
+inline SegmentPoolOs& segment_pool_os() { static WindowsSegmentPoolOs os; return os; }
 #else
 class NoSegmentPoolOs final : public SegmentPoolOs {
 public:

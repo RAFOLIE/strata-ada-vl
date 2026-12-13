@@ -1,10 +1,40 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v4 / `0.1.78-rtx4090-ada-v4`, dev stack `eca7934`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **Qwen4-35B-A3B `UD-Q8_K_XL`** with native support for **both DFlash2 and official MTP drafting**.
+> **Pure C++/CUDA Engine Repository** (v5 / `0.1.78-rtx4090-ada-v5`, Engine dev `v7` `3a14ffa`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** (`8+1` stock experts) at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with native support for **official 2026-12-07 MTP** and **DFlash2**.
 
 ---
 
-## What's New in v4 (`v0.1.78-rtx4090-ada-v4`, Lossless Q8_0 Verified)
+## What's New in v5 (`v0.1.78-rtx4090-ada-v5` · Engine `v7` `3a14ffa` · AI-Coding 1M Edition)
+
+`v5` (`3a14ffa`) targets **real AI coding agent workloads** (DSH / Claude Code / OpenCode style deep multi-turn tool loops & side-request interleaving) under locked **`1M` context (`--max-context 1048576 --rope-scaling yarn --rope-scale 4`), `128K` output (`max_tokens=131072`), INT8 KV (`--kv-resident 32768`), 100% lossless `UD-Q8_K_XL`, and official 2026-12-07 `MTP` (`--spec 3 --spec-min-p 0.5`)**.
+
+### Verified v5 (`v7 3a14ffa`) vs v4 (`v6.1 eca7934`) Bidirectional ABBA Gains
+
+| AI-Coding 1M Workload Metric (Official MTP, Zero Manual Env Vars) | v4 (`eca7934`) | **v5 / Engine v7 (`3a14ffa`)** | Improvement |
+|---|---:|---:|---:|
+| **Multi-Session Thrash (174K Main vs 10x 3K Side Reqs) · Main Switch TTFT** | 4,233.4 ms | **890.5 ms** | **-78.97% (4.75x faster)** |
+| **Multi-Session Thrash · SSD Spills / SSD Read-Backs** | 10 / 2 (`11.7 s` total) | **0 / 0 (`0.0 ms`)** | **-100% eliminated** |
+| **Multi-Session Thrash · Total Park Time / Side-Req TTFT** | 765.8 / 1,096.0 ms | **581.7 / 993.2 ms** | **-24.0% / -9.4%** |
+| **418K Deep Context · Incremental Tool Prefill (`~70` new tok) / TTFT** | 447.5 / 985.0 ms | **214.5 / 746.4 ms** | **-52.1% (2.09x) / -24.2%** |
+| **174K Tool Loop · Incremental Prefill (`+68` / `+180` / `+480` new tok)** | 341.0 / 522.8 / 657.0 ms | **267.5 / 389.0 / 582.5 ms** | **-21.6% / -25.6% / -11.3%** |
+| **174K Tool Loop · Incremental TTFT (`+68` / `+180` / `+480`)** | 585.9 / 765.9 / 914.9 ms | **511.3 / 630.3 / 831.3 ms** | **-12.7% / -17.7% / -9.1%** |
+| **174K Branch-Rewind Re-Park & Incremental Prefill (`par_1..3_d40`)** | 1,098.7 ms | **533.7 ms** | **-51.4% (2.06x faster)** |
+| **174K Tool Loop Decode / 418K Peak Free RAM** | 180.9 t/s / 7.16–7.47 GiB | **180.5 t/s / 7.44–7.56 GiB** | **Flat decode, 0 OOM** |
+| **Lossless Parity (`256`-tok 1M CLI + `16/16` 174K Unaligned `p0%4` Serve)** | `6d7e42bc...` | **100% Bit-Exact SHA Match (16/16)** | **0 diffs, 100% Lossless Q8** |
+| **`sm_89` Kernels (`cuobjdump` vs v4)** | 59 cubins, 0 LOCAL, 534 stack | **59 cubins, 0 PTX, 0 LOCAL, 0 stack delta** | **`kv_append_kernel` 32r/0S/0L** |
+| **Binary Size (`sm_89-real`)** | 46.42 MiB | **46.44 MiB (`48,699,392 B`)** | **5x smaller than stock** |
+
+### Key Changes Included in v5 (Engine `v7` = M2 + M3)
+1. **Incremental Prefill On-Demand `kv_stream_resolve` & Resident-First `fz_staged` (`prefill.cpp`, `kernels.cu`, `kernels.hpp`, `kv_host_dma_parity.cpp`):**
+   - For streamed INT8/FP16 incremental chunks (`T <= 2048`), replaces the upfront `1,056 MiB` 1M staging loan + full-history `[0, p0)` KV DMA with a compact `<=2.2 MiB` staging window (handling unaligned `p0 % 4 != 0` boundary pages cleanly) + `15`-query micro-batched `kv_stream_resolve` (`0` VRAM overflow at `--kv-resident 32768`) + `sel_batch = min(64, T)` (cutting borrowed expert slots by ~400/turn).
+   - Partitions `fz_staged` experts resident-first so VRAM-resident MoE compute overlaps immediately with the first 16 streamed PCIe H2D transfers (`100%` bit-exact; verified by GPU `kv_host_dma_parity` and `16/16` unaligned `p0%4` serve parity).
+2. **Value-Protected 1M `ConversationCache`, CoW Prefix Sharing & `WindowsSegmentPoolOs` (`conversation_*.hpp/.cpp`, `generate.cpp`):**
+   - Protects long coding sessions (`>=16K`) against eviction by short `<8K` side requests (summaries/titles), enforces an `8192`-token SSD spill floor (`SpillCost::kMinSpillTokens`), raises auto cache budget to `60% / 12 GiB` with `evict_for_growth` safety, adds CoW shared read-only prefix segments for borrows/rewinds (`-51.4%` branch rewind time), and implements real Win32 `VirtualAlloc` warm `WindowsSegmentPoolOs` (`8/8` CPU whitebox suites, `19,544+` checks PASS).
+3. **Installer Polish (`scripts/install_4090.ps1`):** Writes Strata Desktop JSON config as clean UTF-8 without BOM on PowerShell 5.1.
+
+---
+
+## Earlier Highlights (v4: `v0.1.78-rtx4090-ada-v4`, Engine `v6.1` `eca7934`)
 
 `v4` consolidates our validated `v4`–`v6.1` engineering stack (`12` commits over `v3`, `0` target-model quantization or pruning, **`0` differing values across `63,569,920` full-vocab FP32 logits vs `v3`**):
 
@@ -136,6 +166,9 @@ All RTX 4090 optimizations activate automatically on `sm_89` 24 GiB GPUs with **
 | Env Var | Effect |
 |---|---|
 | `STRATA_SM89_PERF=0` | Revert all baked `sm_89` v1/v2/v3 defaults |
+| `STRATA_PF_KV_RESOLVE=0` | Disable v5/v7 compact on-demand `kv_stream_resolve` incremental prefill (default on for `T <= 2048`) |
+| `STRATA_PF_FZ_RESFIRST=0` | Disable v5/v7 resident-first `fz_staged` prefill overlap |
+| `STRATA_SHORT_READ=N` | Diagnostic override for small-prompt verify-window vs batched-prefill crossover (default `64`) |
 | `STRATA_PLE_SHARDS=0` | Disable Windows 12-shard lock-free NVMe PLE batch reader (default 12) |
 | `STRATA_PLE_COMPACT=0` | Disable Direct/Mmap GPU `IQ4_NL` PLE dequantization |
 | `STRATA_HCD_EXACT=0` | Disable borrowed `m.xn16` +64 stride padding |
@@ -154,7 +187,7 @@ All RTX 4090 optimizations activate automatically on `sm_89` 24 GiB GPUs with **
 ## Quick Start (Windows + Strata Desktop)
 
 ### Option 1: Prebuilt Release (Fastest)
-1. Download `strata-ada-vl-RTX4090-sm89-CUDA13.4-v4.zip` from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
+1. Download `strata-ada-vl-RTX4090-sm89-CUDA13.4-v5.zip` from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
 2. Run the non-destructive installer in PowerShell:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install_4090.ps1
@@ -179,7 +212,7 @@ powershell -ExecutionPolicy Bypass -File scripts\rollback_4090.ps1
 - `engine/` - Standalone C++/CUDA engine source (`q4_lite` geometry)
 - `data/draft_vocab.bin` - 106,299-token EN + Chinese + CJK + Code MTP draft vocabulary
 - `scripts/` - `build_4090.bat`, `install_4090.ps1`, `rollback_4090.ps1`, `bench_dual_4090.py`, `bench_det_ab.py`, `bench_needle_32k.py`, `bench_official_sampling.py`
-- `docs/` - Roofline analysis ([THEORY.md](docs/THEORY.md)) and decision trails: [v1](docs/decision.tsv), [v2](docs/decisions_v2.tsv), [v3](docs/decisions_v3.tsv), [v4](docs/decisions_v4.tsv), [v5](docs/decisions_v5.tsv), [v6](docs/decisions_v6.tsv), [v6.1](docs/decisions_v6_1.tsv)
+- `docs/` - Roofline analysis ([THEORY.md](docs/THEORY.md)) and decision trails: [v1](docs/decision.tsv), [v2](docs/decisions_v2.tsv), [v3](docs/decisions_v3.tsv), [v4](docs/decisions_v4.tsv), [v5](docs/decisions_v5.tsv), [v6](docs/decisions_v6.tsv), [v6.1](docs/decisions_v6_1.tsv), [v7](docs/decisions_v7.tsv)
 
 ## License
 Based on [Niko1221/Strata](https://github.com/Niko1221/Strata). See [LICENSE](LICENSE) and [notices/](notices/) for license and third-party attribution details.

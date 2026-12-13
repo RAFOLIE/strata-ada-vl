@@ -380,8 +380,9 @@ int main() {
         check(c.reread_tokens_per_ms > 4.99 && c.reread_tokens_per_ms < 5.01, "the prompt speed converges to the measured one");
         check(c.round_trip_ms(236000000) > 339.0 && c.round_trip_ms(236000000) < 341.0, "the round trip converges to 120 + 220 ms");
         check(!c.worth(51, 236000000), "a 51-token conversation is not worth the disk (re-read about 10 ms of tokens)");
-        check(!c.worth(2000, 264000000), "a 2K one is not either here (400 ms against about 1.25 x 380 ms)");
-        check(c.worth(8000, 350000000), "an 8K one is (1600 ms against about 1.25 x 504 ms)");
+        check(!c.worth(2000, 264000000), "a 2K one is not either here (below the 8192-token SSD spill floor)");
+        check(!c.worth(8191, 350000000), "a 8191-token conversation stays below the 8192-token SSD spill floor");
+        check(c.worth(8192, 350000000), "an 8192-token one is worth the disk (1638 ms against about 1.25 x 504 ms)");
         const SpillCost before = c;
         c.saw_prompt(100, 1.0);       // fewer than kMinTokens: a request's fixed costs, not the prompt speed
         c.saw_prompt(4000, 0.0);      // no time: ignored
@@ -389,9 +390,10 @@ int main() {
         c.saw_read(1000, -1.0);       // a clock that went back: ignored
         check(c.reread_tokens_per_ms == before.reread_tokens_per_ms && c.write_bytes_per_ms == before.write_bytes_per_ms &&
               c.read_bytes_per_ms == before.read_bytes_per_ms, "samples that say nothing about the speeds are ignored");
-        SpillCost slow;   // a card that reads prompts at 1 token per ms: the same 2K conversation is worth spilling
+        SpillCost slow;   // a card that reads prompts at 1 token per ms: <8192 still never spills to SSD; >=8192 does
         for (int i = 0; i < 40; ++i) { slow.saw_prompt(2000, 2000.0); slow.saw_write(264000000, 130.0); slow.saw_read(264000000, 250.0); }
-        check(slow.worth(2000, 264000000), "on a slower card a 2K conversation is worth the disk");
+        check(!slow.worth(2000, 264000000), "even on a slower card, a 2K side request does not churn SSD");
+        check(slow.worth(8192, 264000000), "on a slower card an 8192-token conversation is worth the disk");
         check(!c.worth(0, 1) && !slow.worth(0, 1), "an empty conversation never is");
     }
     {   // 2c: the background writer
@@ -484,6 +486,47 @@ int main() {
             const auto p = conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7, 1}, {}, true);
             check(p.first == 3 && p.second, "a held image's live prefix");
             check(conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7}, {}, false).first == 0, "other steering: none");
+        }
+        // v7 M2 regression: CoW-shared + truncated multi-segment K/V (including 713 KiB pooled buffer) round-trips
+        // cleanly through conversation_file.cpp (session_file_write + session_file_read resize_for_overwrite).
+        {
+            const size_t seg = ConversationBuffer::segment_bytes;
+            SavedConversation donor;
+            donor.live.ids = {100, 101, 102, 103};
+            donor.live.gdn.assign(4096, 0x1A);
+            donor.cvec = true;
+            donor.kv.emplace_back();
+            donor.kv[0].cells = 64;
+            donor.kv[0].page_size = 64;
+            donor.kv[0].k.resize(seg + 4096, 0x2B);
+            donor.kv[0].pooled.resize(713216, 0x3C);
+
+            SavedConversation child;
+            child.live.ids = {100, 101, 202, 203};
+            child.live.gdn.assign(4096, 0x4D);
+            child.cvec = true;
+            child.kv.push_back(donor.kv[0].share_cow());
+            const size_t keep_k = 1024 * 1024;
+            child.kv[0].k.truncate_shared_prefix(keep_k);
+            child.kv[0].k.resize_for_overwrite(keep_k + 8192);
+            check(child.kv[0].k.visit(keep_k, 8192, [](uint8_t* p, size_t n, size_t) {
+                if (p == nullptr) return false;
+                std::fill_n(p, n, uint8_t(0x5E));
+                return true;
+            }), "CoW child tail populated before SSD spill");
+
+            uint64_t cow_serial = 0;
+            check(sp.put(child, id, err, &cow_serial) && cow_serial != 0, "CoW-shared multi-segment image spills to SSD");
+            SavedConversation restored;
+            check(sp.take_serial(cow_serial, id, {}, restored, err) &&
+                  restored.kv.size() == 1 && restored.kv[0].k == child.kv[0].k &&
+                  restored.kv[0].pooled == child.kv[0].pooled &&
+                  !restored.kv[0].k.has_shared_segments(),
+                  "CoW-shared multi-segment image restores byte-for-byte from SSD");
+            uint8_t dchk = 0;
+            check(donor.kv[0].k.read(&dchk, keep_k, 1) && dchk == 0x2B &&
+                  donor.kv[0].pooled.read(&dchk, 713215, 1) && dchk == 0x3C,
+                  "donor remains completely intact after CoW child spill and restore");
         }
         sp.close();
     }

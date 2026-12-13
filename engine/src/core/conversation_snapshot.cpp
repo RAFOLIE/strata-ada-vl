@@ -322,14 +322,28 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                                   int64_t upto, bool index, size_t& bytes, std::string& error) {
+                                   int64_t upto, bool index, size_t& bytes, std::string& error,
+                                   int64_t unchanged_tokens, size_t* shared_kept_bytes) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error, false)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
+    if (shared_kept_bytes) *shared_kept_bytes = 0;
+    const bool cow = unchanged_tokens >= 0 && image.has_shared_segments();
+    const int64_t whole_cells = cow ? (std::min(unchanged_tokens, upto) / l.page_size) * l.page_size : 0;
     for (size_t i = 0; i < buffers.size(); ++i) {
-        const size_t n = buffers[i]->allocation_peak(sizes[i]);
+        size_t n = 0;
+        if (cow) {
+            const int64_t clamped = std::min(unchanged_tokens, upto);
+            const size_t keep = i == 4
+                ? (index ? size_t(clamped / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+                : (l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0);
+            n = buffers[i]->allocation_peak_after_truncate(keep, sizes[i]);
+            if (shared_kept_bytes) *shared_kept_bytes += buffers[i]->shared_prefix_bytes(keep);
+        } else {
+            n = buffers[i]->allocation_peak(sizes[i]);
+        }
         if (n == SIZE_MAX || !conversation_detail::add(bytes, n)) {
             error = "conversation snapshot: segmented K/V allocation overflow";
             return false;
@@ -375,6 +389,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        // CoW shared prefix: keep strictly immutable pages [0, keep) shared with the donor and drop/trim
+        // any shared bytes at or past `keep` so the partial tail page and new tokens land in unique storage.
+        dst[i]->truncate_shared_prefix(keep);
         if (fast_host && i < 4) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
@@ -781,7 +798,8 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
         if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
-            image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
+            image.dev_tag || image.pending || image.has_shared_segments() ||
+            !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
             !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||
             !conversation_kv_validate(image, st, g, incoming_tokens, index, error)) {

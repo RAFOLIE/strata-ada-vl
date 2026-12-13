@@ -147,6 +147,9 @@ inline void lower_thread_priority() {
 /// a request's fixed costs do not make re-reading look slow.
 struct SpillCost {
     static constexpr int64_t kMinTokens = 512;
+    /// Short side requests (< 8K tokens: titles, summaries) are cheaper to re-prefill than to
+    /// saturate the SSD tier and evict long coding sessions.
+    static constexpr int64_t kMinSpillTokens = 8192;
     static constexpr double kAlpha = 0.3, kMargin = 1.25;
     double reread_tokens_per_ms = 2.0;
     double write_bytes_per_ms = 1.0e6, read_bytes_per_ms = 1.0e6;
@@ -158,7 +161,9 @@ struct SpillCost {
     void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
-    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    bool worth(int64_t tokens, uint64_t bytes) const {
+        return tokens >= kMinSpillTokens && reread_ms(tokens) > kMargin * round_trip_ms(bytes);
+    }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the

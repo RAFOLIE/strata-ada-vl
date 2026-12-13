@@ -289,6 +289,34 @@ int main() {
         segment_pool_uninstall_for_test();
         check(segment_pool() == nullptr, "uninstalled by the test");
     }
+#if defined(_WIN32)
+    // v7 WindowsSegmentPoolOs: real VirtualAlloc(MEM_RESERVE/COMMIT) + populate touch + VirtualFree(MEM_DECOMMIT) + MEM_RELEASE
+    {
+        SegmentPool win_pool(segment_pool_os(), 16 * MiB);
+        check(win_pool.active() && win_pool.capacity() == 16 * MiB, "WindowsSegmentPoolOs reserves 2 MiB-aligned region");
+        check(win_pool.populate_step(8 * MiB) == 8 * MiB && win_pool.resident_bytes() == 8 * MiB &&
+              win_pool.idle_bytes() == 8 * MiB, "WindowsSegmentPoolOs commits and pre-touches cold granules");
+        uint8_t* a = static_cast<uint8_t*>(win_pool.allocate(4 * MiB));
+        check(a != nullptr && (reinterpret_cast<uintptr_t>(a) % SegmentPool::granule) == 0,
+              "WindowsSegmentPoolOs serves warm granules");
+        std::memset(a, 0x5A, 4 * MiB);
+        check(a[0] == 0x5A && a[4 * MiB - 1] == 0x5A, "WindowsSegmentPoolOs warm range is readable/writable");
+        uint8_t* b = static_cast<uint8_t*>(win_pool.allocate(10 * MiB));   // spans into cold granules: commits on demand
+        check(b != nullptr, "WindowsSegmentPoolOs commits cold granules on demand");
+        std::memset(b, 0xA5, 10 * MiB);
+        check(a[0] == 0x5A && b[0] == 0xA5 && b[10 * MiB - 1] == 0xA5, "live ranges stay isolated");
+        check(win_pool.deallocate(a, 4 * MiB) && win_pool.deallocate(b, 10 * MiB), "deallocate returns ranges to pool");
+        const size_t shrunk = win_pool.shrink(SIZE_MAX);
+        check(shrunk >= 14 * MiB && win_pool.idle_bytes() == 0 && win_pool.resident_bytes() == 0,
+              "WindowsSegmentPoolOs shrink decommits all idle pages");
+        // Re-allocate after MEM_DECOMMIT: commit() re-commits pages cleanly without access violation
+        uint8_t* c = static_cast<uint8_t*>(win_pool.allocate(6 * MiB));
+        check(c != nullptr, "WindowsSegmentPoolOs re-commits granules cleanly after shrink");
+        std::memset(c, 0x3C, 6 * MiB);
+        check(c[0] == 0x3C && c[6 * MiB - 1] == 0x3C, "re-committed range is writable and intact");
+        check(win_pool.deallocate(c, 6 * MiB), "deallocate re-committed range");
+    }
+#endif
     std::printf("conversation_segment_pool_test: %d checks passed\n", checks);
     return 0;
 }

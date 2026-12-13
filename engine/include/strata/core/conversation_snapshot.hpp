@@ -19,7 +19,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& state, const Mo
                           int64_t upto, bool include_index, std::string& error,
                           int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr);
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                                   int64_t upto, bool include_index, size_t& bytes, std::string& error);
+                                   int64_t upto, bool include_index, size_t& bytes, std::string& error,
+                                   int64_t unchanged_tokens = -1, size_t* shared_kept_bytes = nullptr);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                               int64_t upto, bool include_index, std::string& error);
@@ -222,7 +223,7 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
                                  const QsaState* draft, size_t& bytes, std::string& error);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
                                          const SessionState& session, const ModelGeometry& g, const QsaState* draft,
-                                         size_t& bytes, std::string& error);
+                                         size_t& bytes, std::string& error, size_t* already_resident = nullptr);
 // `storage` (optional, STRATA_CKPT_POOL): dropped checkpoints whose vectors the image's running state and checkpoint
 // copies go into (their pages are in: no fresh pages to fault); the ones not used are left in it.
 // `moved` (optional): checkpoints the caller drops after this, moved into the image after the copies of the view's

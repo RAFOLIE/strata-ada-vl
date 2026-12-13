@@ -166,16 +166,50 @@ int main() {
                                    std::numeric_limits<uint64_t>::max(), 0), "maximal exact bound");
     check(!conversation_memory_admit(std::numeric_limits<uint64_t>::max(),
                                     std::numeric_limits<uint64_t>::max(), 1), "maximal sum overflow rejected");
-    // #3493: the budget used when --conversation-cache-mib is not given
+    // #3493 + v7: the budget used when --conversation-cache-mib is not given (60% above floor, cap 12288 MiB)
     const auto GiB = [](uint64_t n) { return n << 30; };
     check(auto_conversation_cache_mib({}, 2560) == 0, "unknown telemetry: no cache");
     check(auto_conversation_cache_mib(GiB(2), 2560) == 0, "below the parking floor: off");
-    check(auto_conversation_cache_mib(GiB(4), 2560) == 0, "4 GiB free: 40% of 1.5 GiB is under 1 GiB: off");
-    check(auto_conversation_cache_mib(GiB(8), 2560) == 2048, "8 GiB free: 40% of 5.5 GiB, in steps of 256");
-    check(auto_conversation_cache_mib(GiB(20), 2560) == 7168, "20 GiB free: 40% of 17.5 GiB");
-    check(auto_conversation_cache_mib(GiB(40), 2560) == 8192, "capped at 8 GiB");
-    check(auto_conversation_cache_mib(GiB(1000), 0) == 8192, "a big server: still the cap");
+    check(auto_conversation_cache_mib(GiB(4), 2560) == 0, "4 GiB free: 60% of 1.5 GiB is under 1 GiB: off");
+    check(auto_conversation_cache_mib(GiB(8), 2560) == 3328, "8 GiB free: 60% of 5.5 GiB, in steps of 256");
+    check(auto_conversation_cache_mib(GiB(15), 8192) == 4096, "15 GiB free, 8 GiB floor: 60% of 7 GiB fits 189K + 2nd session");
+    check(auto_conversation_cache_mib(GiB(20), 2560) == 10752, "20 GiB free: 60% of 17.5 GiB");
+    check(auto_conversation_cache_mib(GiB(23), 2560) == 12288, "23 GiB free: hits 12 GiB cap");
+    check(auto_conversation_cache_mib(GiB(40), 2560) == 12288, "capped at 12 GiB");
+    check(auto_conversation_cache_mib(GiB(1000), 0) == 12288, "a big server: still the 12 GiB cap");
     check(auto_conversation_cache_mib(GiB(40), 1000000) == 0, "a floor above the RAM: off, no underflow");
+    // v6.1 Fix-1 + v7: host KV growth reclaims pools first, then evicts parked entries before refusing minimum step.
+    {
+        uint64_t avail = GiB(3);   // 2.5 GiB reserve leaves 512 MiB; minimum step needs 1 GiB
+        int reclaims = 0, evicts = 0;
+        int64_t target = 131072;
+        const int64_t minimum = 65536;
+        auto sample = [&]() -> std::optional<uint64_t> { return avail; };
+        auto peak = [&](int64_t to) -> uint64_t { return to == minimum ? GiB(1) : GiB(2); };
+        auto reclaim = [&] { ++reclaims; avail += 256ull << 20; };          // pool shrink alone still short by 256 MiB
+        auto evict_one = [&] {
+            if (evicts >= 2) return false;
+            ++evicts;
+            avail += 512ull << 20;
+            return true;
+        };
+        check(conversation_growth_admit(target, minimum, sample, peak, reclaim, evict_one) &&
+              target == minimum && reclaims == 1 && evicts == 1,
+              "host KV growth shrinks pools then evicts one parked conversation to admit minimum step");
+    }
+    {
+        uint64_t avail = GiB(3);
+        int reclaims = 0, evicts = 0;
+        int64_t target = 131072;
+        const int64_t minimum = 65536;
+        check(!conversation_growth_admit(target, minimum,
+                  [&]() -> std::optional<uint64_t> { return avail; },
+                  [&](int64_t) -> uint64_t { return GiB(2); },
+                  [&] { ++reclaims; },
+                  [&] { if (evicts >= 2) return false; ++evicts; return true; }) &&
+              target == minimum && reclaims == 1 && evicts == 2,
+              "host KV growth refuses cleanly after exhausting reclaim and parked evictions");
+    }
     // Test the real provider without assuming any particular amount of free RAM.
     const auto available = available_host_bytes();
     check(!available || conversation_memory_admit(available, 0, 0), "provider returns bytes or unknown");

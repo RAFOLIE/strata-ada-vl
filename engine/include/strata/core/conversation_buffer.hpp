@@ -31,9 +31,9 @@ inline void segment_free(void* p, size_t bytes) noexcept {
 }
 }   // namespace conversation_buffer_detail
 
-// Snapshot-owned host storage. Appending never relocates existing payloads;
-// only the small segment directory can move. No sharing or copy-on-write is
-// needed because a parked image and its retained active buffers have one owner.
+// Snapshot-owned host storage with copy-on-write segment sharing. Appending never
+// relocates existing payloads; immutable prefix segments can be shared across
+// borrowed/rewound snapshots and are deep-copied automatically on mutation.
 class ConversationBuffer {
 public:
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
@@ -45,8 +45,22 @@ public:
             return true;
         });
     }
-    ConversationBuffer(const ConversationBuffer&) = default;
-    ConversationBuffer& operator=(const ConversationBuffer&) = default;
+    ConversationBuffer(const ConversationBuffer& other) : size_(other.size_) {
+        segments_.reserve(other.segments_.size());
+        for (const auto& s : other.segments_) {
+            auto seg = std::make_shared<Segment>();
+            seg->reserve(s.len);
+            seg->resize(s.len);
+            if (s.len) std::memcpy(seg->data(), s.buf->data(), s.len);
+            segments_.push_back(SegmentRef{std::move(seg), s.len});
+        }
+    }
+    ConversationBuffer& operator=(const ConversationBuffer& other) {
+        if (this == &other) return *this;
+        ConversationBuffer copy(other);
+        *this = std::move(copy);
+        return *this;
+    }
     ConversationBuffer(ConversationBuffer&& other) noexcept
         : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
@@ -55,21 +69,55 @@ public:
         size_ = std::exchange(other.size_, 0);
         return *this;
     }
+    /// Return an explicit zero-copy copy-on-write view sharing all underlying segments.
+    ConversationBuffer share_cow() const {
+        ConversationBuffer out;
+        out.segments_ = segments_;
+        out.size_ = size_;
+        return out;
+    }
 
     size_t size() const { return size_; }
     bool empty() const { return size_ == 0; }
     size_t segment_count() const { return segments_.size(); }
+    bool has_shared_segments() const {
+        for (const auto& segment : segments_)
+            if (segment.shared()) return true;
+        return false;
+    }
     size_t bytes() const {
-        size_t n = segments_.capacity() * sizeof(Segment);
+        size_t n = segments_.capacity() * sizeof(SegmentRef);
         for (const auto& segment : segments_) n += segment.capacity();
         return n;
+    }
+    /// Backing bytes uniquely owned by this buffer (excludes segments currently shared via CoW).
+    size_t private_bytes() const {
+        size_t n = 0;
+        for (const auto& segment : segments_)
+            if (!segment.shared()) n += segment.capacity();
+        return n;
+    }
+    /// Backing bytes of segments that are currently shared (use_count > 1) and retained
+    /// after `truncate_shared_prefix(keep)`. Used to compute net new physical RAM on CoW parks.
+    size_t shared_prefix_bytes(size_t keep) const {
+        if (!has_shared_segments()) return 0;
+        const size_t limit = std::min(keep, size_);
+        size_t covered = 0, shared_cap = 0;
+        for (const auto& seg : segments_) {
+            if (covered >= limit) break;
+            if (seg.shared()) shared_cap += seg.capacity();
+            covered += seg.size();
+        }
+        return shared_cap;
     }
     // Includes the old directory while reserve allocates its replacement.
     // Saturation makes an overflowing estimate fail admission before resize.
     size_t allocation_peak(size_t n) const {
         size_t total = bytes();
         if (n <= size_) return total;
-        const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
+        const size_t spare = (segments_.empty() || segments_.back().shared())
+            ? 0
+            : segments_.back().capacity() - segments_.back().size();
         const size_t extra = n - size_ - std::min(n - size_, spare);
         const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
         if (!add(total, full * segment_bytes)) return SIZE_MAX;
@@ -78,7 +126,37 @@ public:
         size_t count = segments_.size();
         if (!add(count, full + (tail != 0))) return SIZE_MAX;
         if (count > segments_.capacity() &&
-            (count > SIZE_MAX / sizeof(Segment) || !add(total, count * sizeof(Segment)))) return SIZE_MAX;
+            (count > SIZE_MAX / sizeof(SegmentRef) || !add(total, count * sizeof(SegmentRef)))) return SIZE_MAX;
+        return total;
+    }
+    /// Exact allocation peak for `truncate_shared_prefix(keep)` followed by `resize*(n)`.
+    /// Matches `allocation_peak(n)` when no segments are shared or `keep >= size_`.
+    size_t allocation_peak_after_truncate(size_t keep, size_t n) const {
+        if (!has_shared_segments() || keep >= size_) return allocation_peak(n);
+        size_t kept_size = 0, kept_count = 0, total = segments_.capacity() * sizeof(SegmentRef);
+        size_t last_cap = 0, last_len = 0;
+        bool last_shared = false;
+        for (const auto& seg : segments_) {
+            if (kept_size >= keep) break;
+            const size_t take = std::min(seg.size(), keep - kept_size);
+            if (!add(total, seg.capacity())) return SIZE_MAX;
+            kept_size += take;
+            ++kept_count;
+            last_cap = seg.capacity();
+            last_len = take;
+            last_shared = seg.shared();
+        }
+        if (n <= kept_size) return total;
+        const size_t spare = (kept_count == 0 || last_shared) ? 0 : (last_cap - last_len);
+        const size_t extra = n - kept_size - std::min(n - kept_size, spare);
+        const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
+        if (!add(total, full * segment_bytes)) return SIZE_MAX;
+        if (tail && !add(total, segment_capacity(tail, full ? segment_bytes : last_cap, kept_size != 0, kept_size)))
+            return SIZE_MAX;
+        size_t count = kept_count;
+        if (!add(count, full + (tail != 0))) return SIZE_MAX;
+        if (count > segments_.capacity() &&
+            (count > SIZE_MAX / sizeof(SegmentRef) || !add(total, count * sizeof(SegmentRef)))) return SIZE_MAX;
         return total;
     }
     void resize(size_t n, uint8_t value = 0) { resize_impl(n, &value); }
@@ -86,23 +164,28 @@ public:
         if (n > size_) {
             const size_t held = size_;
             const bool growing = held != 0;
-            const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
+            const size_t spare = (segments_.empty() || segments_.back().shared())
+                ? 0
+                : segments_.back().capacity() - segments_.back().size();
             const size_t extend = std::min(n - size_, spare);
             const size_t extra = n - size_ - extend;
             segments_.reserve(segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
             if (extend) {
-                if (value) segments_.back().resize(segments_.back().size() + extend, *value);
-                else segments_.back().resize(segments_.back().size() + extend);
+                auto& back = segments_.back();
+                if (back.buf->size() != back.len) back.buf->resize(back.len);
+                if (value) back.buf->resize(back.len + extend, *value);
+                else back.buf->resize(back.len + extend);
+                back.len += extend;
                 size_ += extend;
             }
             while (size_ < n) {
                 const size_t count = std::min(segment_bytes, n - size_);
                 const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
-                Segment segment;
-                segment.reserve(segment_capacity(count, previous, growing, held));
-                if (value) segment.resize(count, *value);
-                else segment.resize(count);
-                segments_.push_back(std::move(segment));
+                auto seg = std::make_shared<Segment>();
+                seg->reserve(segment_capacity(count, previous, growing, held));
+                if (value) seg->resize(count, *value);
+                else seg->resize(count);
+                segments_.push_back(SegmentRef{std::move(seg), count});
                 size_ += count;
                 progress_beat();   // #2049: zero-filling 16 MiB of fresh pages is slow when the host is paging
             }
@@ -111,7 +194,11 @@ public:
                 size_ -= segments_.back().size();
                 segments_.pop_back();
             }
-            if (size_ > n) segments_.back().resize(segments_.back().size() - (size_ - n));
+            if (size_ > n) {
+                const size_t new_len = segments_.back().size() - (size_ - n);
+                segments_.back().len = new_len;
+                if (!segments_.back().shared()) segments_.back().buf->resize(new_len);
+            }
             size_ = n;
         }
     }
@@ -119,6 +206,12 @@ public:
     // resize() without the zero fill of what it adds (the fresh pages are not touched here): only for a caller that
     // writes every added byte before anything reads it (STRATA_PARK_ASYNC's background copy)
     void resize_for_overwrite(size_t n) { resize_impl(n, nullptr); }
+    /// Drop shared tail segments past `keep` and narrow a shared boundary segment's view to `keep`
+    /// without mutating or copying the underlying shared storage. No-op when no segment is shared.
+    void truncate_shared_prefix(size_t keep) {
+        if (keep >= size_ || !has_shared_segments()) return;
+        resize_impl(keep, nullptr);
+    }
 
     // Allocation ranges include the spare capacity in the final segment.
     template<class Fn> bool visit_allocations(Fn fn) const {
@@ -128,11 +221,36 @@ public:
     }
 
     // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
+    // Non-const visit detaches (copy-on-write) any shared segment before exposing writable pointers.
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
-        return visit_impl(*this, offset, count, fn);
+        if (offset > size_ || count > size_ - offset) return false;
+        size_t begin = 0;
+        for (size_t i = 0; i < segments_.size() && count; ++i) {
+            const size_t end = begin + segments_[i].size();
+            if (offset < end) {
+                ensure_unique(i);
+                const size_t n = std::min(count, end - offset);
+                if (!fn(segments_[i].data() + (offset - begin), n, offset)) return false;
+                offset += n; count -= n;
+            }
+            begin = end;
+        }
+        return count == 0;
     }
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) const {
-        return visit_impl(*this, offset, count, fn);
+        if (offset > size_ || count > size_ - offset) return false;
+        size_t begin = 0;
+        for (const auto& segment : segments_) {
+            if (!count) break;
+            const size_t end = begin + segment.size();
+            if (offset < end) {
+                const size_t n = std::min(count, end - offset);
+                if (!fn(segment.data() + (offset - begin), n, offset)) return false;
+                offset += n; count -= n;
+            }
+            begin = end;
+        }
+        return count == 0;
     }
     bool read(void* target, size_t offset, size_t count) const {
         return visit(offset, count, [&](const uint8_t* p, size_t n, size_t at) {
@@ -147,7 +265,8 @@ public:
             const auto& left = segments_[a];
             const auto& right = other.segments_[b];
             const size_t n = std::min(left.size() - x, right.size() - y);
-            if (std::memcmp(left.data() + x, right.data() + y, n)) return false;
+            if (!(left.buf.get() == right.buf.get() && x == y) &&
+                std::memcmp(left.data() + x, right.data() + y, n)) return false;
             x += n; y += n;
             if (x == left.size()) { ++a; x = 0; }
             if (y == right.size()) { ++b; y = 0; }
@@ -167,6 +286,24 @@ private:
         template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
     };
     using Segment = std::vector<uint8_t, DefaultInit<uint8_t>>;
+    struct SegmentRef {
+        std::shared_ptr<Segment> buf;
+        size_t len = 0;
+        uint8_t* data() { return buf->data(); }
+        const uint8_t* data() const { return buf->data(); }
+        size_t size() const { return len; }
+        size_t capacity() const { return buf->capacity(); }
+        bool shared() const { return buf.use_count() > 1; }
+    };
+    void ensure_unique(size_t idx) {
+        if (!segments_[idx].shared()) return;
+        auto copy = std::make_shared<Segment>();
+        const size_t keep = segments_[idx].len;
+        copy->reserve(keep);
+        copy->resize(keep);
+        if (keep) std::memcpy(copy->data(), segments_[idx].buf->data(), keep);
+        segments_[idx].buf = std::move(copy);
+    }
     // A fresh capture allocates exactly its payload. Later appends reserve
     // geometrically growing segments, bounded by 16 MiB. Small chat turns then
     // extend the final allocation instead of adding one transfer per turn.
@@ -184,22 +321,7 @@ private:
         n += extra;
         return true;
     }
-    template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
-        if (offset > self.size_ || count > self.size_ - offset) return false;
-        size_t begin = 0;
-        for (auto& segment : self.segments_) {
-            if (!count) break;
-            const size_t end = begin + segment.size();
-            if (offset < end) {
-                const size_t n = std::min(count, end - offset);
-                if (!fn(segment.data() + (offset - begin), n, offset)) return false;
-                offset += n; count -= n;
-            }
-            begin = end;
-        }
-        return count == 0;
-    }
-    std::vector<Segment> segments_;
+    std::vector<SegmentRef> segments_;
     size_t size_ = 0;
 };
 

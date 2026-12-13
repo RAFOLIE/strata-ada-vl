@@ -1298,5 +1298,180 @@ int main() {
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
+    {
+        // v7 M2: Value-aware eviction & short-vs-long protection (< 8K never evicts >= 16K)
+        auto make_len = [](int32_t seed, size_t n_tok, size_t kv_bytes) {
+            SavedConversation s;
+            s.live.ids.resize(n_tok);
+            for (size_t i = 0; i < n_tok; ++i) s.live.ids[i] = seed + (int32_t) i;
+            s.live.gdn.resize(64, 1);
+            s.kv.emplace_back();
+            s.kv.back().cells = (int64_t) ((n_tok + 3) / 4 * 4);
+            s.kv.back().page_size = 4;
+            s.kv.back().k.resize(kv_bytes, (uint8_t) (seed & 0xFF));
+            return s;
+        };
+        // 1) Long session (20K) is oldest; 3 short side requests (3K) arrive; 4th short request MUST evict
+        //    the oldest short side request (NOT the 20K session!).
+        auto long_img = make_len(100000, 20000, 4096);
+        auto short_sample = make_len(1, 3000, 1024);
+        const size_t long_b = long_img.bytes(), short_b = short_sample.bytes();
+        ConversationCache cache(long_b + 4 * short_b + 4096, 4);
+        uint64_t long_serial = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+        check(cache.put(std::move(long_img), 0, &long_serial) && long_serial != 0, "park 20K main session");
+        check(cache.put(make_len(1, 3000, 1024), 0, &s1) &&
+              cache.put(make_len(20000, 3000, 1024), 0, &s2) &&
+              cache.put(make_len(40000, 3000, 1024), 0, &s3), "park 3 short side requests");
+        check(cache.put(make_len(60000, 3000, 1024), 0, &s4), "4th short request fits by evicting oldest short");
+        check(cache.find(long_serial) != nullptr && cache.find(s1) == nullptr &&
+              cache.find(s2) != nullptr && cache.find(s3) != nullptr && cache.find(s4) != nullptr &&
+              cache.evictions() == 1,
+              "value-aware drop_oldest evicted oldest <8K side request instead of older 20K main session");
+
+        // 2) Short side request refuses to park when it would evict a >=16K session (both byte budget & slot cap)
+        ConversationCache tight(long_b + short_b - 1, 4);
+        uint64_t ls = 0;
+        check(tight.put(make_len(100000, 20000, 4096), 0, &ls), "park 20K session in tight budget");
+        check(!tight.make_room(short_b, 0, 3000) && !tight.put(make_len(1, 3000, 1024)),
+              "short <8K request skips parking rather than evicting >=16K session by budget");
+        tight.guard(ls);
+        check(!tight.make_room(short_b, 0, 3000) && !tight.guard_blocked(),
+              "short <8K request never sets guard_blocked to convert a borrow into taking a >=16K donor");
+        tight.unguard();
+        check(tight.find(ls) != nullptr && tight.evictions() == 0, "20K session untouched, 0 evictions");
+        check(tight.oldest_evictable_bytes(true) == 0 && tight.evictable_bytes(true) == 0 && !tight.evict_oldest(true),
+              "RAM gate with protect_long=true never evicts >=16K session for <8K request");
+        // Another >=16K session CAN still evict the older >=16K session when needed
+        uint64_t ls2 = 0;
+        check(tight.put(make_len(200000, 20000, 4096), 0, &ls2) && tight.find(ls) == nullptr &&
+              tight.find(ls2) != nullptr && tight.evictions() == 1,
+              "another >=16K session can evict older >=16K session");
+
+        // Slot-cap protection: 2 slots full of >=16K sessions refuse a <8K request
+        ConversationCache full_long(10 * long_b, 2);
+        uint64_t la = 0, lb = 0;
+        check(full_long.put(make_len(100000, 16384, 4096), 0, &la) &&
+              full_long.put(make_len(200000, 16384, 4096), 0, &lb), "2 slots full of >=16K sessions");
+        check(!full_long.put(make_len(1, 3000, 1024)) && full_long.size() == 2 && full_long.evictions() == 0,
+              "<8K request refused when all slots hold >=16K sessions");
+    }
+    {
+        // v7 M2: CoW ConversationBuffer prefix sharing, partial tail deep-copy isolation, donor eviction reuse
+        const size_t seg = ConversationBuffer::segment_bytes;
+        ConversationBuffer donor;
+        donor.resize(seg + 4096, 0x41);   // 16 MiB + 4 KiB
+        // Mark distinct byte at tail boundary
+        donor.visit(seg - 1, 2, [](uint8_t* p, size_t n, size_t at) {
+            for (size_t i = 0; i < n; ++i) p[i] = (at + i == ConversationBuffer::segment_bytes - 1) ? 0xBB : 0xCC;
+            return true;
+        });
+        const uint8_t* donor_seg0 = nullptr;
+        donor.visit_allocations([&](const uint8_t* p, size_t, size_t idx) { if (idx == 0) donor_seg0 = p; return true; });
+        check(!donor.has_shared_segments() && donor.private_bytes() >= seg + 4096 && donor.private_bytes() <= donor.bytes(),
+              "donor starts uniquely owned");
+
+        // Normal copy constructor keeps independent value semantics
+        ConversationBuffer deep = donor;
+        check(!donor.has_shared_segments() && !deep.has_shared_segments() && deep == donor,
+              "normal copy constructor deep-copies without sharing segments");
+
+        ConversationBuffer child = donor.share_cow();
+        check(donor.has_shared_segments() && child.has_shared_segments() && child.private_bytes() == 0,
+              "share_cow shares segments with 0 private bytes");
+        // Truncate shared prefix inside seg 0 (mimicking borrow at <32K tokens) and append new branch data
+        const size_t keep = 1024 * 1024;
+        const size_t target = keep + 8192;
+        const size_t predicted_peak = child.allocation_peak_after_truncate(keep, target);
+        const size_t predicted_shared = child.shared_prefix_bytes(keep);
+        check(predicted_shared == seg && predicted_peak < donor.bytes() + 1024 * 1024,
+              "shared_prefix_bytes and allocation_peak_after_truncate drop unkept donor tail segments");
+        child.truncate_shared_prefix(keep);
+        check(child.size() == keep && child.has_shared_segments() && donor.size() == seg + 4096,
+              "truncate_shared_prefix narrows child view without modifying donor");
+        child.resize_for_overwrite(target);
+        check(child.bytes() <= predicted_peak,
+              "CoW truncate + append stays within allocation_peak_after_truncate");
+        child.visit(keep, 8192, [](uint8_t* p, size_t n, size_t) { std::memset(p, 0x77, n); return true; });
+        const uint8_t* child_seg0 = nullptr;
+        child.visit_allocations([&](const uint8_t* p, size_t, size_t idx) { if (idx == 0) child_seg0 = p; return true; });
+        check(child_seg0 == donor_seg0 && child.segment_count() == 2,
+              "CoW prefix [0, keep) keeps exact shared pointer; appended tail lands in new unique segment");
+        // Partial-page recopy boundary (keep = seg - 32 KiB, target = seg <= donor.size()):
+        // allocation_peak_after_truncate must include the new unique tail segment!
+        {
+            ConversationBuffer split = donor.share_cow();
+            const size_t split_keep = seg - 32768;
+            const size_t split_peak = split.allocation_peak_after_truncate(split_keep, seg);
+            split.truncate_shared_prefix(split_keep);
+            split.resize_for_overwrite(seg);
+            check(split.bytes() <= split_peak && split.segment_count() == 2,
+                  "partial-page recopy at target <= donor.size() fits allocation_peak_after_truncate");
+        }
+        // Verify donor untouched and child exact across boundary
+        uint8_t dchk = 0, cchk[2] = {};
+        check(donor.read(&dchk, keep, 1) && dchk == 0x41 &&
+              donor.read(&dchk, seg - 1, 1) && dchk == 0xBB &&
+              donor.read(&dchk, seg, 1) && dchk == 0xCC,
+              "donor bytes completely untouched after child truncate + append");
+        check(child.read(cchk, keep - 1, 2) && cchk[0] == 0x41 && cchk[1] == 0x77,
+              "child sees shared prefix + unique written tail");
+        // Explicit mutable visit into shared segment detaches (deep-copies) only that segment
+        child.visit(0, 1, [](uint8_t* p, size_t, size_t) { p[0] = 0xEE; return true; });
+        check(!child.has_shared_segments() && donor.read(&dchk, 0, 1) && dchk == 0x41 &&
+              child.read(&cchk[0], 0, 1) && cchk[0] == 0xEE,
+              "mutable visit on shared segment detaches cleanly without mutating donor");
+
+        // Donor eviction edge case: child holds narrowed shared view, donor dies (use_count 2->1), then child grows with fill
+        ConversationBuffer donor2;
+        donor2.resize(4096, 0x11);
+        ConversationBuffer child2 = donor2.share_cow();
+        child2.truncate_shared_prefix(1024);
+        donor2 = ConversationBuffer{};   // donor2 destroyed; child2 now sole owner of 4096-byte buf with len=1024
+        check(!child2.has_shared_segments(), "child2 becomes unique after donor2 freed");
+        child2.resize(2048, 0x22);
+        std::vector<uint8_t> got(2048);
+        check(child2.read(got.data(), 0, 2048) &&
+              std::all_of(got.begin(), got.begin() + 1024, [](uint8_t v) { return v == 0x11; }) &&
+              std::all_of(got.begin() + 1024, got.end(), [](uint8_t v) { return v == 0x22; }),
+              "regrowing narrowed formerly-shared segment initializes newly extended range properly");
+    }
+    {
+        // v7 M2: ConversationCache::retain_cow & retain_cow_from_serial + repeated limit_reuse + donor drop
+        SavedConversation donor;
+        donor.live.ids.resize(16);
+        for (int32_t i = 0; i < 16; ++i) donor.live.ids[(size_t) i] = 10 + i;
+        donor.live.gdn.resize(64, 1);
+        donor.kv.emplace_back();
+        donor.kv.back().cells = 16;
+        donor.kv.back().page_size = 4;
+        donor.kv.back().pooled_rows = 1;
+        donor.kv.back().k.resize(16 * 64, 0x33);   // 64 bytes/cell
+        donor.kv.back().pooled.resize(512, 0x44);
+        const size_t donor_b = donor.bytes();
+        ConversationCache cache(donor_b, 4);   // exact budget = donor_b (0 spare bytes!)
+        uint64_t serial = 0;
+        check(cache.put(std::move(donor), 0, &serial) && cache.bytes() == donor_b, "park donor at exact budget");
+        check(cache.retain_cow_from_serial(serial, 12), "retain_cow_from_serial succeeds with 0 extra budget");
+        check(cache.bytes() == donor_b && cache.retained_tokens() == 12,
+              "CoW retained view does not double-charge cache budget");
+        cache.limit_reuse(9);    // narrows unchanged_tokens without breaking captured_tokens/cells/pooled_rows
+        cache.limit_reuse(5);
+        const std::vector<int32_t> branch = {10, 11, 12, 13, 14, 99, 100};
+        auto reuse = cache.take_reuse_for(branch);
+        check(reuse.captured_tokens == 16 && reuse.unchanged_tokens == 5 && reuse.kv.size() == 1 &&
+              reuse.kv[0].cells == 16 && reuse.kv[0].pooled_rows == 1 &&
+              reuse.kv[0].k.size() == 16 * 64 && reuse.kv[0].pooled.size() == 512 &&
+              reuse.kv[0].k.has_shared_segments(),
+              "retain_cow_from_serial preserves donor validation extent and zero-copy shared segments");
+        reuse = {};   // release consumed view so donor is sole owner before re-retaining
+        // Re-retain and verify donor eviction smoothly transfers unique ownership to reuse without budget drift
+        check(cache.retain_cow_from_serial(serial, 12), "re-retain CoW view");
+        check(cache.evict_oldest(), "evict donor while CoW view is retained");
+        check(cache.size() == 0 && cache.bytes() > 0 && cache.bytes() <= donor_b,
+              "after donor eviction, CoW retained view transitions to unique ownership and stays within budget");
+        auto after_evict = cache.take_reuse_for(branch);
+        check(after_evict.unchanged_tokens == 5 && !after_evict.kv[0].k.has_shared_segments() && cache.bytes() == 0,
+              "after donor eviction, retained K/V is uniquely owned and still reusable");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

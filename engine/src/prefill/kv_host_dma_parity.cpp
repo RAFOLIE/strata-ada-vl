@@ -94,18 +94,24 @@ int run_format(int fmt) {
     int32_t* d_table = nullptr;
     if (!ck(cudaMalloc(&d_table, table.size() * 4), "table") ||
         !ck(cudaMemcpy(d_table, table.data(), table.size() * 4, cudaMemcpyHostToDevice), "table up")) return 2;
-    // per path (0 = kernel stores, 1 = DMA): host copy (pinned, mapped), staging pool, slot pool, read-back buffer
-    Pools host[2], host_dev[2], stage[2], slots[2], back[2];
-    for (int w = 0; w < 2; ++w) {
+    // per path (0 = kernel stores, 1 = full-stage DMA, 2 = compact-stage DMA with stage_page0 = p0/ps):
+    // host copy (pinned, mapped), staging pool, slot pool, read-back buffer
+    const bool test_compact = fmt == k::kKvF16 || fmt == k::kKvInt8;
+    const int n_ways = test_compact ? 3 : 2;
+    const int64_t compact_pages = (2045 + ps - 1) / ps + 2;
+    const int64_t compact_rows = compact_pages * nkv * ps;
+    Pools host[3], host_dev[3], stage[3], slots[3], back[3];
+    for (int w = 0; w < n_ways; ++w) {
         for (int i = 0; i < na; ++i) {
             const size_t bytes = (size_t) rows * arrs[(size_t) i].row;
+            const size_t st_bytes = (size_t) (w == 2 ? compact_rows : rows) * arrs[(size_t) i].row;
             uint8_t *h = nullptr, *hd_ptr = nullptr, *st = nullptr, *sl = nullptr, *bk = nullptr;
             if (!ck(cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable), "host copy") ||
                 !ck(cudaHostGetDevicePointer((void**) &hd_ptr, h, 0), "host device pointer") ||
-                !ck(cudaMalloc(&st, bytes), "stage") || !ck(cudaMalloc(&sl, bytes), "slots") || !ck(cudaMalloc(&bk, bytes), "back"))
+                !ck(cudaMalloc(&st, st_bytes), "stage") || !ck(cudaMalloc(&sl, bytes), "slots") || !ck(cudaMalloc(&bk, bytes), "back"))
                 return 2;
             std::memset(h, 0, bytes);
-            ck(cudaMemset(st, 0xA5, bytes), "stage junk");
+            ck(cudaMemset(st, 0xA5, st_bytes), "stage junk");
             ck(cudaMemset(sl, 0x5A, bytes), "slots junk");
             ck(cudaMemset(bk, 0x00, bytes), "back zero");
             host[w].a.push_back(h); host_dev[w].a.push_back(hd_ptr); stage[w].a.push_back(st); slots[w].a.push_back(sl);
@@ -131,18 +137,40 @@ int run_format(int fmt) {
         ck(cudaMemcpy(dV, V.data(), V.size() * 4, cudaMemcpyHostToDevice), "V up");
         // the uploads and the junk fills run on the legacy stream, which the two non-blocking streams do not wait for
         if (!ck(cudaDeviceSynchronize(), "uploads")) return 2;
-        for (int w = 0; w < 2; ++w) {
+        for (int w = 0; w < n_ways; ++w) {
             const k::KvHostPools hp = as_host(host_dev[w], fmt), sp = as_host(stage[w], fmt), lp = as_host(slots[w], fmt);
-            // the prompt path: this layer's cells [0, p0) from the host copy into the staging pool first
-            k::kv_stage_from_host(as_attn(stage[w], fmt), hp, fmt, (p0 + ps - 1) / ps, s, cs);
-            const k::KvHostPools* host_w = w == 0 ? &hp : nullptr;
-            if (fmt == k::kKvQ4)
-                k::kv_append_q4(lp.k_q4, lp.v_q4, d_table, p0, T, dK, dV, s, cs, host_w, &sp);
-            else
+            if (w == 2) {
+                const int64_t b0 = p0 / ps, b1 = (end + ps - 1) / ps, nb_pages = b1 - b0;
+                // Poison compact stage before every chunk to catch missing boundary pre-stage or partial writes.
+                for (int i = 0; i < na; ++i)
+                    ck(cudaMemsetAsync(stage[w].a[(size_t) i], 0xA5, (size_t) compact_rows * arrs[(size_t) i].row, cs), "compact junk");
+                if (p0 % ps != 0) {
+                    for (int i = 0; i < na; ++i) {
+                        const size_t pbytes = (size_t) (nkv * ps) * arrs[(size_t) i].row;
+                        ck(cudaMemcpyAsync(stage[w].a[(size_t) i], host_dev[w].a[(size_t) i] + (size_t) b0 * pbytes,
+                                           pbytes, cudaMemcpyDefault, cs), "compact boundary pre-stage");
+                    }
+                }
                 strata::prefill::kv_append(dK, dV, T, p0, d_table, ps, fmt == k::kKvF16 ? lp.k_pool : nullptr,
                                            fmt == k::kKvF16 ? lp.v_pool : nullptr, lp.k_q, lp.v_q, lp.k_scale, lp.v_scale,
-                                           cs, host_w, &sp);
-            if (w == 1) k::kv_unstage_to_host(as_attn(stage[w], fmt), hp, fmt, p0 / ps, (end + ps - 1) / ps, s, cs);
+                                           cs, nullptr, &sp, b0);
+                for (int i = 0; i < na; ++i) {
+                    const size_t pbytes = (size_t) (nkv * ps) * arrs[(size_t) i].row;
+                    ck(cudaMemcpyAsync(host_dev[w].a[(size_t) i] + (size_t) b0 * pbytes, stage[w].a[(size_t) i],
+                                       (size_t) nb_pages * pbytes, cudaMemcpyDefault, cs), "compact unstage");
+                }
+            } else {
+                // the prompt path: this layer's cells [0, p0) from the host copy into the staging pool first
+                k::kv_stage_from_host(as_attn(stage[w], fmt), hp, fmt, (p0 + ps - 1) / ps, s, cs);
+                const k::KvHostPools* host_w = w == 0 ? &hp : nullptr;
+                if (fmt == k::kKvQ4)
+                    k::kv_append_q4(lp.k_q4, lp.v_q4, d_table, p0, T, dK, dV, s, cs, host_w, &sp);
+                else
+                    strata::prefill::kv_append(dK, dV, T, p0, d_table, ps, fmt == k::kKvF16 ? lp.k_pool : nullptr,
+                                               fmt == k::kKvF16 ? lp.v_pool : nullptr, lp.k_q, lp.v_q, lp.k_scale, lp.v_scale,
+                                               cs, host_w, &sp);
+                if (w == 1) k::kv_unstage_to_host(as_attn(stage[w], fmt), hp, fmt, p0 / ps, (end + ps - 1) / ps, s, cs);
+            }
             // a reader on another stream, ordered only by an event recorded right after the append's calls
             ck(cudaEventRecord(ev, cs), "event record");
             ck(cudaStreamWaitEvent(rd, ev, 0), "reader wait");
@@ -155,35 +183,38 @@ int run_format(int fmt) {
         if (!ck(cudaDeviceSynchronize(), "sync") || !ck(cudaGetLastError(), "kernels")) return 2;
         // compare every written cell: host copies (host side), read-backs, and the whole slot pools
         std::vector<uint8_t> b0, b1;
-        for (int i = 0; i < na; ++i) {
-            const size_t rb = arrs[(size_t) i].row, bytes = (size_t) rows * rb;
-            b0.resize(bytes); b1.resize(bytes);
-            ck(cudaMemcpy(b0.data(), back[0].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "back0");
-            ck(cudaMemcpy(b1.data(), back[1].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "back1");
-            int64_t d_host = 0, d_back = 0, d_zero = 0;
-            for (int64_t pos = 0; pos < end; ++pos)
-                for (int64_t h = 0; h < nkv; ++h) {
-                    const size_t r = (size_t) (((pos / ps) * nkv + h) * ps + pos % ps) * rb;
-                    if (std::memcmp(host[0].a[(size_t) i] + r, host[1].a[(size_t) i] + r, rb) != 0) ++d_host;
-                    if (std::memcmp(b0.data() + r, b1.data() + r, rb) != 0) ++d_back;
-                    if (std::memcmp(b0.data() + r, host[0].a[(size_t) i] + r, rb) != 0) ++d_back;
-                    bool zero = true;   // a written row of a nonzero input is never all zero: catches a missing copy
-                    for (size_t j = 0; j < rb; ++j) zero = zero && host[1].a[(size_t) i][r + j] == 0;
-                    if (zero) ++d_zero;
-                }
-            ck(cudaMemcpy(b0.data(), slots[0].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "slots0");
-            ck(cudaMemcpy(b1.data(), slots[1].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "slots1");
-            const bool slots_eq = std::memcmp(b0.data(), b1.data(), bytes) == 0;
-            const bool ok = d_host == 0 && d_back == 0 && d_zero == 0 && slots_eq;
-            std::printf("%s chunk p0 %lld T %lld array %d: host rows differing %lld, read-back rows differing %lld, "
-                        "all-zero rows %lld, slot pools %s: %s\n", fmt_name(fmt), (long long) p0, (long long) T, i,
-                        (long long) d_host, (long long) d_back, (long long) d_zero, slots_eq ? "equal" : "DIFFER",
-                        ok ? "ok" : "FAIL");
-            if (!ok) ++bad;
+        for (int w = 1; w < n_ways; ++w) {
+            for (int i = 0; i < na; ++i) {
+                const size_t rb = arrs[(size_t) i].row, bytes = (size_t) rows * rb;
+                b0.resize(bytes); b1.resize(bytes);
+                ck(cudaMemcpy(b0.data(), back[0].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "back0");
+                ck(cudaMemcpy(b1.data(), back[w].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "backw");
+                int64_t d_host = 0, d_back = 0, d_zero = 0;
+                for (int64_t pos = 0; pos < end; ++pos)
+                    for (int64_t h = 0; h < nkv; ++h) {
+                        const size_t r = (size_t) (((pos / ps) * nkv + h) * ps + pos % ps) * rb;
+                        if (std::memcmp(host[0].a[(size_t) i] + r, host[w].a[(size_t) i] + r, rb) != 0) ++d_host;
+                        if (std::memcmp(b0.data() + r, b1.data() + r, rb) != 0) ++d_back;
+                        if (std::memcmp(b0.data() + r, host[0].a[(size_t) i] + r, rb) != 0) ++d_back;
+                        bool zero = true;   // a written row of a nonzero input is never all zero: catches a missing copy
+                        for (size_t j = 0; j < rb; ++j) zero = zero && host[w].a[(size_t) i][r + j] == 0;
+                        if (zero) ++d_zero;
+                    }
+                ck(cudaMemcpy(b0.data(), slots[0].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "slots0");
+                ck(cudaMemcpy(b1.data(), slots[w].a[(size_t) i], bytes, cudaMemcpyDeviceToHost), "slotsw");
+                const bool slots_eq = std::memcmp(b0.data(), b1.data(), bytes) == 0;
+                const bool ok = d_host == 0 && d_back == 0 && d_zero == 0 && slots_eq;
+                std::printf("%s[%s] chunk p0 %lld T %lld array %d: host rows differing %lld, read-back rows differing %lld, "
+                            "all-zero rows %lld, slot pools %s: %s\n", fmt_name(fmt), w == 2 ? "compact" : "full",
+                            (long long) p0, (long long) T, i,
+                            (long long) d_host, (long long) d_back, (long long) d_zero, slots_eq ? "equal" : "DIFFER",
+                            ok ? "ok" : "FAIL");
+                if (!ok) ++bad;
+            }
         }
     }
     cudaFree(dK); cudaFree(dV); cudaFree(d_table);
-    for (int w = 0; w < 2; ++w)
+    for (int w = 0; w < n_ways; ++w)
         for (int i = 0; i < na; ++i) {
             cudaFreeHost(host[w].a[(size_t) i]); cudaFree(stage[w].a[(size_t) i]); cudaFree(slots[w].a[(size_t) i]);
             cudaFree(back[w].a[(size_t) i]);

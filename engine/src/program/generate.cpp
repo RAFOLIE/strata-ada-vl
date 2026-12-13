@@ -556,7 +556,7 @@ size_t ckpt_pool_ready_env() {
 }
 // how many dropped checkpoints the pool keeps (a batch admission drops and takes about two): 2, or more when STRATA_CKPT_POOL_READY asks
 size_t ckpt_pool_cap_env() { return std::max<size_t>(2, ckpt_pool_ready_env()); }
-// STRATA_PARK_SEGPOOL_MIB=N (read once; Linux only, inert where the OS layer is not written - Windows, macOS): the host buffers of parked
+// STRATA_PARK_SEGPOOL_MIB=N (read once; Linux and Windows; inert on macOS): the host buffers of parked
 // conversations (K/V segments of 512 KiB and more) come from one arena of N MiB (at most a quarter of the conversation cache) that a
 // background thread makes resident, so a park's first touch of fresh pages is paid once at start instead of at every park (include/
 // strata/core/conversation_segment_pool.hpp).  Unset: the engine's default, min(2 GiB, a quarter of the cache) in 64 MiB steps
@@ -12699,7 +12699,8 @@ int main(int argc, char** argv) {
     // Room for `cells` cells (rounded up to a step). Quiesce before moving any slot or host pointer.
     bool host_short = false;
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce,
-                          const std::function<bool()>& reclaim = {}) -> bool {
+                          const std::function<bool()>& reclaim = {},
+                          const std::function<bool(bool&)>& evict_one = {}) -> bool {
         host_short = false;
         if (host_cells && host_cells < o.max_context && cells > host_cells) {
             const auto start = Clock::now();
@@ -12727,8 +12728,14 @@ int main(int argc, char** argv) {
                 return peak;
             };
             bool reclaim_failed = false;
-            const bool fits = strata::core::conversation_growth_admit(target, minimum,
-                [] { return strata::core::available_host_bytes(); }, peak_bytes, [&] { reclaim_failed = reclaim && !reclaim(); });
+            const bool fits = evict_one
+                ? strata::core::conversation_growth_admit(target, minimum,
+                    [] { return strata::core::available_host_bytes(); }, peak_bytes,
+                    [&] { reclaim_failed = reclaim && !reclaim(); },
+                    [&] { return !reclaim_failed && evict_one(reclaim_failed); })
+                : strata::core::conversation_growth_admit(target, minimum,
+                    [] { return strata::core::available_host_bytes(); }, peak_bytes,
+                    [&] { reclaim_failed = reclaim && !reclaim(); });
             if (reclaim_failed) return false;   // device failure, not a recoverable RAM refusal
             host_short = !fits;
             if (host_short) {
@@ -15444,10 +15451,15 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
                 if (!spill_cost.worth(tokens, bytes)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: not spilling %lld tokens (%s): reading them again "
-                                         "(about %.0f ms here) costs less than the SSD round trip of %llu MiB (about %.0f ms)\n",
-                                 (long long) tokens, why, spill_cost.reread_ms(tokens), (unsigned long long) (bytes >> 20),
-                                 spill_cost.round_trip_ms(bytes));
+                    if (tokens < strata::core::SpillCost::kMinSpillTokens) {
+                        std::fprintf(stderr, "strata serve: conversation cache: not spilling %lld tokens (%s): below the %lld-token SSD spill floor\n",
+                                     (long long) tokens, why, (long long) strata::core::SpillCost::kMinSpillTokens);
+                    } else {
+                        std::fprintf(stderr, "strata serve: conversation cache: not spilling %lld tokens (%s): reading them again "
+                                             "(about %.0f ms here) costs less than the SSD round trip of %llu MiB (about %.0f ms)\n",
+                                     (long long) tokens, why, spill_cost.reread_ms(tokens), (unsigned long long) (bytes >> 20),
+                                     spill_cost.round_trip_ms(bytes));
+                    }
                     return false;
                 }
             }
@@ -15529,6 +15541,20 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // Last resort when even the minimum host KV growth step is short: evict one parked conversation
+        // (short side requests first) and release any freed pool pages back to the OS.
+        const auto evict_for_growth = [&](bool& dev_failed) -> bool {
+            if (!conversations.evict_oldest()) return false;
+            if (spill_writer) {
+                spill_writer->wait_idle();
+                spill_reclaim();
+            }
+            if (pools_budget.idle_bytes()) {
+                if (cudaDeviceSynchronize() != cudaSuccess) { dev_failed = true; return false; }
+                pools_budget.shrink(SIZE_MAX);
+            }
+            return true;
+        };
         // #879: nothing parked is kept - the SSD tier's entries and what the writer holds (queued ones unwritten, the one in
         // flight once written).  How many conversations went.
         auto spill_clear = [&]() -> size_t {
@@ -15562,6 +15588,7 @@ int main(int argc, char** argv) {
         // STRATA_PARK_ASYNC: set by the request around its park - the live checkpoints it drops right after (they move
         // into the parked image instead of being copied); a background allocation then refills STRATA_CKPT_POOL
         std::function<bool(const ConvCheckpoint&)> park_drops;
+        uint64_t last_parked_serial = 0;
         std::future<void> pool_refill;
         // STRATA_CKPT_POOL_READY=N (with STRATA_CKPT_POOL): the pool holds N checkpoints whose vectors already have the
         // session's sizes (the ones conversation_checkpoint_save resizes to, so a pooled one is never resized) with their
@@ -15609,6 +15636,7 @@ int main(int argc, char** argv) {
         };
         pool_topup();   // the first request's checkpoints find the pool full
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
+            last_parked_serial = 0;
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
             // Named, so a stall report says "parking"; its copies beat (conversation_copy.hpp), so the watchdog
@@ -15729,9 +15757,11 @@ int main(int argc, char** argv) {
                 return true;
             }
             const size_t fresh_estimate = estimate;
+            size_t reuse_resident = 0;
             if (!reuse.kv.empty() && !strata::core::conversation_snapshot_capture_bytes(
-                    reuse, view, src.session, g, draft0, estimate, err)) {
+                    reuse, view, src.session, g, draft0, estimate, err, &reuse_resident)) {
                 reuse = {};
+                reuse_resident = 0;
                 estimate = fresh_estimate;
                 err.clear();
             }
@@ -15742,15 +15772,18 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
-            if (!conversations.make_room(estimate, held)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+            const bool protect_long = (int64_t) src.ids.size() < strata::core::ConversationCache::kShortProtectTokens;
+            if (!conversations.make_room(estimate, held, (int64_t) src.ids.size())) {
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s; snapshot %zu MiB)\n",
+                             protect_long ? "short side request would evict a long conversation or exceeds budget"
+                                          : "snapshot exceeds available budget",
                              estimate >> 20);
                 return true;
             }
             const auto t0 = Clock::now();
             try {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
-                const size_t retained = reuse.bytes() + stage_retained;
+                const size_t retained = reuse_resident + stage_retained;
                 const size_t additional = estimate > retained ? estimate - retained : 0;
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
                 // above only balanced the cache's own budget, so a full cache leaves this one short even
@@ -15785,8 +15818,8 @@ int main(int argc, char** argv) {
                     const strata::core::EvictForRam r = strata::core::evict_for_ram(
                         admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
                         [&]() -> size_t {
-                            const size_t b = conversations.oldest_evictable_bytes();
-                            if (b == 0 || !conversations.evict_oldest()) return 0;
+                            const size_t b = conversations.oldest_evictable_bytes(protect_long);
+                            if (b == 0 || !conversations.evict_oldest(protect_long)) return 0;
                             if (spill_writer) {   // (2c: the victim went to the background writer: its memory is back once written)
                                 spill_writer->wait_idle();
                                 spill_reclaim();
@@ -15797,14 +15830,14 @@ int main(int argc, char** argv) {
                         conversations.slots(),
                         // #2253: short by more than every parked conversation that may go holds: none is evicted
                         (uint64_t) additional > UINT64_MAX - floor ? UINT64_MAX : (uint64_t) additional + floor,
-                        (uint64_t) conversations.evictable_bytes());
+                        (uint64_t) conversations.evictable_bytes(protect_long));
                     fits = r.fits;
                     evicted = r.evicted;
                     no_progress = r.no_progress;
                     if (r.cannot_help) {
                         char note[160];
                         std::snprintf(note, sizeof note, "; short by %llu MiB, more than the %zu parked hold (%zu MiB), so none was evicted",
-                                      (unsigned long long) (r.short_by >> 20), conversations.size(), conversations.evictable_bytes() >> 20);
+                                      (unsigned long long) (r.short_by >> 20), conversations.size(), conversations.evictable_bytes(protect_long) >> 20);
                         cannot_help_note = note;
                     }
                 }
@@ -15879,7 +15912,9 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
-                const bool stored = conversations.put(std::move(image), held);
+                uint64_t parked_serial = 0;
+                const bool stored = conversations.put(std::move(image), held, &parked_serial);
+                if (stored) last_parked_serial = parked_serial;
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
                              stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -20786,7 +20821,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
-                    if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce, reclaim_for_growth)) {
+                    if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce, reclaim_for_growth, evict_for_growth)) {
                         if (host_short) { refuse("not enough RAM for saved conversation KV", strata::core::SessionError::memory); continue; }
                         if (host_cells) { std::printf("ERR host KV could not grow to the saved conversation\n"); return 1; }
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
@@ -21301,7 +21336,7 @@ int main(int argc, char** argv) {
             auto kv_quiesce = adapt_quiesce;
             if (kvg.on || host_cells) {   // allocate before any prompt write or restore
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
-                if (!kvg_ensure(n + 256, kv_quiesce, reclaim_for_growth)) {
+                if (!kvg_ensure(n + 256, kv_quiesce, reclaim_for_growth, evict_for_growth)) {
                     if (host_short) { std::printf("ERR insufficient RAM to grow the host KV for this prompt\n"); continue; }
                     std::printf("ERR the K/V cannot grow to this prompt: %s\n", host_cells ? "host KV allocation failed" : "no VRAM is left");
                     std::fflush(stdout);
@@ -21994,9 +22029,21 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
-                       !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
-                std::printf("ERR %s\n", err.c_str());
-                return 1;
+                       !swapped_parked) {
+                if (!park_current(incoming ? incoming->bytes() : 0)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
+                // Live-checkpoint rewind: the session retains [0, resume) identical to the snapshot just parked.
+                // Keep a zero-copy CoW prefix view of that exact entry so the next branch park reuses those pages.
+                if (!incoming && !borrow && slot_source < 0 && resume > 0 && last_parked_serial != 0 &&
+                    stages.empty() && want_cvec == cvec_cached &&
+#ifdef STRATA_WITH_LOOP
+                    want_loop_key == loop_key_cached &&
+#endif
+                    std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                    (void) conversations.retain_cow_from_serial(last_parked_serial, resume);
+                }
             }
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
@@ -22132,6 +22179,13 @@ int main(int argc, char** argv) {
                 resume = parked.tokens;
                 from_live = false;
                 conversations.count_borrow();
+                if ((int64_t) live.size() == parked.tokens && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+#ifdef STRATA_WITH_LOOP
+                    conversations.retain_cow(donor->kv, (int64_t) donor->live.ids.size(), parked.tokens, live, loop_key_cached);
+#else
+                    conversations.retain_cow(donor->kv, (int64_t) donor->live.ids.size(), parked.tokens, live);
+#endif
+                }
                 std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -25073,7 +25127,7 @@ int main(int argc, char** argv) {
                 // The verifier and a draft chain can both write ahead of the accepted prefix.
                 static_assert(strata::kernels::kVerifyMaxT * 2 <= 128);
                 if (host_cells && host_cells < o.max_context && p + 128 > host_cells &&
-                    !kvg_ensure(p + 128, adapt_quiesce, reclaim_for_growth)) {
+                    !kvg_ensure(p + 128, adapt_quiesce, reclaim_for_growth, evict_for_growth)) {
                     if (!host_short) { std::printf("ERR host KV could not grow for the next window\n"); return 1; }
 #if defined(STRATA_HAVE_DFLASH2)
                     if (req_df2 && !flush_solo_df2(p)) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -25367,7 +25421,7 @@ int main(int argc, char** argv) {
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
-                    !kvg_ensure(p + T + 64, adapt_quiesce, reclaim_for_growth)) {
+                    !kvg_ensure(p + T + 64, adapt_quiesce, reclaim_for_growth, evict_for_growth)) {
                     std::printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return 1;
                 }
