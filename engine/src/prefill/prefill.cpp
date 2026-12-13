@@ -1873,6 +1873,9 @@ bool fz_resfirst_on() {
 int64_t kv_resolve_pages(size_t T, const strata::kernels::QsaShapes& s) {
     return (int64_t) ((T + (size_t) s.page_size - 1) / (size_t) s.page_size) + 2;
 }
+int64_t kv_live_slots(const core::QsaState& st) {
+    return st.active_slots > 0 ? st.active_slots : st.n_slots;
+}
 int64_t kv_resolve_batch(int64_t n_slots, int64_t cap, int64_t page_size) {
     // resolve_kernel uses RT = 1024 threads (kv_stream.cu) and each query touches at most (cap / page_size + 2)
     // distinct pages (kv_stream.hpp): bounding batch size by (n_slots - 2) / per_q guarantees zero cache overflow.
@@ -1884,7 +1887,7 @@ int64_t kv_resolve_batch(int64_t n_slots, int64_t cap, int64_t page_size) {
 bool kv_resolve_layout(size_t T, const core::QsaState& q0, const strata::kernels::QsaShapes& s, int64_t cap) {
     return kv_resolve_enabled() && !stage_own() && q0.kv_mode == 1 && !q0.kv_q4 && !q0.kv_hybrid &&
            T > 0 && (int64_t) T <= kv_resolve_max_chunk() &&
-           kv_resolve_batch(q0.n_slots, cap, s.page_size) >= 1;
+           kv_resolve_batch(kv_live_slots(q0), cap, s.page_size) >= 1;
 }
 int64_t sel_batch_for(size_t T, const core::QsaState& q0, const strata::kernels::QsaShapes& s, int64_t cap) {
     if (kv_resolve_layout(T, q0, s, cap)) return std::min<int64_t>(64, std::max<int64_t>(1, (int64_t) T));
@@ -5938,7 +5941,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool staged = st.kv_mode == 1;
                     const bool use_kv_resolve = staged &&
                         (m.kv_resolve_stage || (!kv_prefetch && kv_resolve_layout((size_t) T, st, s, m.cap)));
-                    if (use_kv_resolve && kv_resolve_batch(st.n_slots, m.cap, s.page_size) < 1) {
+                    if (use_kv_resolve && kv_resolve_batch(kv_live_slots(st), m.cap, s.page_size) < 1) {
                         err = "prefill: KV resolve layout requires more resident KV slots";
                         return false;
                     }
@@ -6268,7 +6271,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     bool gated = false;
                     if (use_kv_resolve) {
                         const strata::kernels::QsaAttnPools pools = core::qsa_attn_pools(st);
-                        const int64_t res_batch = kv_resolve_batch(st.n_slots, m.cap, s.page_size);
+                        const int64_t res_batch = kv_resolve_batch(kv_live_slots(st), m.cap, s.page_size);
                         const int64_t attn_h_ld = ld_a > 0 ? ld_a : ZV;
                         {
                             static bool told_resolve = false;

@@ -469,12 +469,206 @@ void swap_transfer_failure() {
     fail_copy=0;
 }
 #endif
+
+void hybrid_elastic_vmm_bounds() {
+    ModelGeometry g;
+    g.n_layers = 4; g.n_expert = 256; g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    std::string error;
+    ConversationStateSizes z;
+    check(conversation_state_sizes(g, z, error), "hybrid bounds: model sizes");
+
+    // Streamed INT8 Hybrid Elastic state: logical 96 cells (24 pages, 26 logical pooled rows),
+    // 12 VA-reserved VRAM slots (max_vram_slots = n_slots = 12), only 4 active_slots mapped,
+    // and only 4 idx_pooled rows (128 B) mapped -> safe meta_cells = 15 (covers upto <= 15 incl. spare row).
+    Pools p(g, 1);
+    auto& st = p.st;
+    st.kv_mode = 1;
+    st.n_slots = 12;
+    st.max_vram_slots = 12;
+    st.active_slots = 4;
+    st.hybrid_elastic = true;
+    st.meta_cells = 15;
+    st.meta_max_cells = 96;
+    st.idx_pooled_allocation = st.idx_pooled;
+    st.idx_pooled_allocation_bytes = 4 * (size_t) g.idx_key_dim * sizeof(float); // 128 B = 4 mapped rows (0..3)
+
+    // Authoritative host pool covers full 96 cells (simulates post-trim state where Host KV stays grown while VMM shrank).
+    const size_t k_bytes = 96 * (size_t) g.n_head_kv * (size_t) g.head_dim;
+    const size_t s_bytes = 96 * (size_t) g.n_head_kv * (size_t) (g.head_dim / 64) * 2;
+    std::vector<uint8_t> host_mem(k_bytes * 2 + s_bytes * 2, 0x66);
+    st.host_cpu_base = host_mem.data();
+    st.host_device_base = host_mem.data();
+    st.host_allocation_bytes = host_mem.size();
+    st.host_cells = 96;
+    st.host.k_q = (int8_t*) (host_mem.data());
+    st.host.v_q = (int8_t*) (host_mem.data() + k_bytes);
+    st.host.k_scale = (uint16_t*) (host_mem.data() + 2 * k_bytes);
+    st.host.v_scale = (uint16_t*) (host_mem.data() + 2 * k_bytes + s_bytes);
+
+    std::vector<int32_t> page(24, -1), block(12, -1), stamp(12, -1), ref(12, 0), miss_b(12, 0), miss_s(12, 0), ctl(16, 0);
+    ctl[10] = 4;
+    st.page_table = page.data();
+    st.map.page_table = page.data(); st.map.n_blocks = 24; st.map.n_slots = 12;
+    st.map.slot_block = block.data(); st.map.slot_stamp = stamp.data(); st.map.slot_ref = ref.data();
+    st.map.miss_block = miss_b.data(); st.map.miss_slot = miss_s.data(); st.map.ctl = ctl.data();
+
+    // Poison unmapped high pooled rows [4..26) so any accidental read/write is caught immediately.
+    std::fill(p.data[4].begin() + (std::ptrdiff_t) st.idx_pooled_allocation_bytes, p.data[4].end(), 0xee);
+
+    std::vector<uint8_t> gdn(z.gdn, 0xa5), ple(z.ple, 0xa5);
+    SessionState ss;
+    ss.max_cells = 96; ss.layer_hi = g.n_layers; ss.gdn_alloc = g.n_gdn_layers(); ss.qsa_alloc = 1;
+    ss.qsa_states = &st; ss.gdn_state = (float*) gdn.data(); ss.ple_hist = (float*) ple.data();
+
+    auto make_img = [&](size_t tokens) {
+        SavedConversation img;
+        img.geometry = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads, g.ssm_v_heads,
+                        g.ssm_d_conv, g.ssm_conv_channels, g.ssm_value_dim, g.n_head, g.n_head_kv, g.head_dim,
+                        g.idx_q_heads, g.idx_key_dim, g.hc, g.hc_lr, g.n_expert, g.n_ff};
+        img.layer_hi = g.n_layers;
+        img.live.ids.resize(tokens);
+        for (size_t i = 0; i < tokens; ++i) img.live.ids[i] = (int32_t) (i + 1);
+        img.live.gdn.resize(z.gdn, 0x22); img.live.ple.resize(z.ple, 0x22);
+        img.live.tails.resize(z.tail, 0x22); img.live.dead.resize(z.dead, 0x22); img.live.block_pos.resize(z.block_pos, 0x22);
+        ConversationKv kv;
+        kv.format = qsa_kv_format(st);
+        kv.cells = (int64_t) (((tokens + 3) / 4) * 4);
+        kv.page_size = 4; kv.heads = g.n_head_kv; kv.head_dim = g.head_dim; kv.idx_dim = g.idx_key_dim;
+        kv.pooled_rows = tokens > 0 ? (int64_t) (tokens / 4 + 1) : 0;
+        kv.k.resize((size_t) kv.cells * (size_t) g.n_head_kv * (size_t) g.head_dim, 0x33);
+        kv.v.resize(kv.k.size(), 0x44);
+        kv.k_scale.resize((size_t) kv.cells * (size_t) g.n_head_kv * (size_t) (g.head_dim / 64) * 2, 0x55);
+        kv.v_scale.resize(kv.k_scale.size(), 0x55);
+        kv.pooled.resize((size_t) kv.pooled_rows * (size_t) g.idx_key_dim * sizeof(float), 0x77);
+        img.kv.push_back(std::move(kv));
+        return img;
+    };
+
+    const SavedConversation short_img = make_img(15);    // 15/4+1 = 4 rows == 128 B (exact mapped ceiling)
+    const SavedConversation boundary_img = make_img(16); // 16/4+1 = 5 rows == 160 B > 128 B (exact spare-row OOB)
+    const SavedConversation long_img = make_img(24);     // 24/4+1 = 7 rows == 224 B > 128 B (trimmed long session)
+
+    // 1. Structural pre-grow validation MUST succeed even while meta_cells == 15 (so kvg_ensure can run next).
+    check(conversation_snapshot_validate(long_img, ss, g, nullptr, error),
+          "hybrid bounds: structural validate allows parked 24-tok image before kvg_ensure");
+    check(conversation_snapshot_validate_restore(long_img, ss, g, nullptr, error),
+          "hybrid bounds: validate_restore passes pre-grow when host_cells covers image");
+    check(conversation_snapshot_validate(boundary_img, ss, g, nullptr, error),
+          "hybrid bounds: structural validate allows 16-tok boundary image");
+    check(conversation_checkpoint_validate(boundary_img.live, ss, g, error),
+          "hybrid bounds: checkpoint validate allows 16-tok boundary pre-grow");
+    size_t est = 0;
+    const std::vector<ConversationImageKey> no_imgs;
+    const std::vector<ConversationCheckpoint> no_ckpts;
+    const ConversationView long_view{long_img.live.ids, no_imgs, no_ckpts, true};
+    check(conversation_snapshot_bytes(long_view, ss, g, nullptr, est, error) && est == long_img.bytes(),
+          "hybrid bounds: capture byte estimate works pre-grow");
+
+    // 2. Every actual GPU access path MUST reject unmapped meta_cells (both 24-tok and exact spare-row 16-tok) BEFORE CUDA!
+    check(conversation_snapshot_restore(long_img, ss, g, nullptr, error) == ConversationRestore::invalid,
+          "hybrid bounds: snapshot_restore rejects unmapped 24-tok idx_pooled before CUDA");
+    check(conversation_snapshot_restore(boundary_img, ss, g, nullptr, error) == ConversationRestore::invalid,
+          "hybrid bounds: snapshot_restore rejects 16-tok spare-row OOB before CUDA");
+    check(conversation_snapshot_restore_prefix(long_img, 16, ss, g, nullptr, error) == ConversationRestore::invalid,
+          "hybrid bounds: snapshot_restore_prefix rejects 16-tok spare-row OOB before CUDA");
+    check(!conversation_kv_restore(long_img.kv[0], st, g, 24, true, error),
+          "hybrid bounds: kv_restore rejects unmapped 24-tok idx_pooled");
+    check(!conversation_kv_restore(boundary_img.kv[0], st, g, 16, true, error),
+          "hybrid bounds: kv_restore rejects 16-tok spare-row OOB");
+    check(!conversation_kv_restore_prefix(long_img.kv[0], st, g, 24, 16, true, error),
+          "hybrid bounds: kv_restore_prefix rejects 16-tok spare-row OOB");
+    ConversationKv tmp_kv;
+    check(!conversation_kv_save(tmp_kv, st, g, 16, true, error),
+          "hybrid bounds: kv_save rejects reading unmapped 16-tok spare row");
+    check(!conversation_kv_save(tmp_kv, st, g, 24, true, error),
+          "hybrid bounds: kv_save rejects reading unmapped 24-tok rows");
+    SavedConversation tmp_snap;
+    check(!conversation_snapshot_save(tmp_snap, long_view, ss, g, nullptr, error),
+          "hybrid bounds: snapshot_save rejects unmapped 24-tok view before CUDA");
+    std::vector<SessionKvSource> tmp_sources;
+    check(!conversation_snapshot_sources(tmp_snap, tmp_sources, long_view, ss, g, nullptr, error),
+          "hybrid bounds: snapshot_sources rejects unmapped 24-tok view before CUDA");
+    SessionKvSource tmp_src;
+    check(!conversation_kv_source(tmp_src, st, g, 16, true, error),
+          "hybrid bounds: kv_source rejects unmapped 16-tok spare row");
+    check(!conversation_kv_copy(st, st, g, 16, true, error),
+          "hybrid bounds: kv_copy rejects unmapped 16-tok spare row");
+    check(!conversation_checkpoint_restore(boundary_img.live, ss, g, error),
+          "hybrid bounds: checkpoint_restore rejects writing unmapped row 4 before CUDA");
+    check(!conversation_checkpoint_copy(ss, ss, boundary_img.live.ids, g, error),
+          "hybrid bounds: checkpoint_copy rejects writing unmapped row 4 before CUDA");
+    uint64_t fp = 0;
+    check(!conversation_kv_verify(boundary_img.kv[0], st, g, 16, true, fp, error),
+          "hybrid bounds: kv_verify rejects reading unmapped 16-tok spare row");
+    {
+        SavedConversation swap_in = long_img;
+        ConversationSwapPlan plan;
+        check(!conversation_kv_swap_prepare(plan, swap_in, ss, g, nullptr, 15, error),
+              "hybrid bounds: kv_swap_prepare rejects unmapped incoming idx_pooled");
+    }
+
+    // 3. Invalid active_slots bounds (negative or > n_slots) must be rejected cleanly.
+    st.active_slots = -1;
+    check(!conversation_kv_validate(short_img.kv[0], st, g, 15, true, error),
+          "hybrid bounds: negative active_slots rejected");
+    st.active_slots = st.n_slots + 1;
+    check(!conversation_kv_validate(short_img.kv[0], st, g, 15, true, error),
+          "hybrid bounds: active_slots > n_slots rejected");
+    st.active_slots = 4;
+    check(conversation_kv_validate(short_img.kv[0], st, g, 15, true, error),
+          "hybrid bounds: valid active_slots=4 <= n_slots=12 accepted");
+
+    // Verify zero writes touched unmapped high pooled bytes or live buffers during all rejections.
+    check(std::all_of(p.data[4].begin() + (std::ptrdiff_t) st.idx_pooled_allocation_bytes, p.data[4].end(),
+                      [](uint8_t b) { return b == 0xee; }),
+          "hybrid bounds: unmapped pooled tail remained completely untouched");
+    check(std::all_of(gdn.begin(), gdn.end(), [](uint8_t b) { return b == 0xa5; }),
+          "hybrid bounds: GDN state untouched by rejected restores");
+
+    // 4. Tightened idx_pooled_allocation_bytes guard (even if meta_cells were stale/higher, allocation_bytes still fences).
+    st.meta_cells = 96;
+    check(!conversation_kv_save(tmp_kv, st, g, 16, true, error),
+          "hybrid bounds: idx_pooled_allocation_bytes fences even if meta_cells stale");
+    check(conversation_snapshot_restore(boundary_img, ss, g, nullptr, error) == ConversationRestore::invalid,
+          "hybrid bounds: snapshot_restore fenced by idx_pooled_allocation_bytes");
+    st.meta_cells = 15;
+
+#if defined(CONVERSATION_TEST_TRANSFERS)
+    // 5. Positive path under injected host transfers: exact 15-tok save/restore, prefix restore of 24-tok -> 15-tok,
+    //    and full 24-tok restore after simulating kvg_ensure growth.
+    copy_calls = sync_calls = fail_copy = fail_sync = 0; copied_bytes = 0;
+    const ConversationView short_view{short_img.live.ids, no_imgs, no_ckpts, true};
+    SavedConversation saved_short;
+    check(conversation_snapshot_save(saved_short, short_view, ss, g, nullptr, error),
+          "hybrid bounds: 15-tok snapshot_save succeeds within 128 B mapped pooled range");
+    check(saved_short.kv[0].pooled.size() == st.idx_pooled_allocation_bytes,
+          "hybrid bounds: 15-tok save copied exactly 4 mapped pooled rows (128 B)");
+    check(std::all_of(p.data[4].begin() + (std::ptrdiff_t) st.idx_pooled_allocation_bytes, p.data[4].end(),
+                      [](uint8_t b) { return b == 0xee; }),
+          "hybrid bounds: 15-tok save never touched unmapped pooled tail");
+    check(conversation_snapshot_restore_prefix(long_img, 15, ss, g, nullptr, error) == ConversationRestore::restored,
+          "hybrid bounds: 15-tok prefix restore from 24-tok parked image succeeds at meta_cells=15");
+    check(std::all_of(p.data[4].begin() + (std::ptrdiff_t) st.idx_pooled_allocation_bytes, p.data[4].end(),
+                      [](uint8_t b) { return b == 0xee; }),
+          "hybrid bounds: prefix restore wrote only mapped 128 B pooled range");
+
+    // Simulate kvg_ensure growing meta_cells to 31 (8 mapped pooled rows = 256 B).
+    st.meta_cells = 31;
+    st.idx_pooled_allocation_bytes = 8 * (size_t) g.idx_key_dim * sizeof(float);
+    check(conversation_snapshot_restore(long_img, ss, g, nullptr, error) == ConversationRestore::restored,
+          "hybrid bounds: 24-tok snapshot_restore succeeds after kvg_ensure meta_cells growth");
+    check(conversation_checkpoint_restore(boundary_img.live, ss, g, error),
+          "hybrid bounds: 16-tok checkpoint_restore succeeds after meta_cells growth");
+#endif
+}
 }
 
 int main() {
 #if defined(CONVERSATION_TEST_TRANSFERS) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     swap_transfer_failure();
 #endif
+    hybrid_elastic_vmm_bounds();
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);

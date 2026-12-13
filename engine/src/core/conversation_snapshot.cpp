@@ -103,15 +103,26 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 // Image validation and size estimates can precede growth. Fence the actual reads and
-// writes at the current allocation, even when max_cells describes a much larger session.
-bool backed(const QsaState& st, int64_t cells, std::string& error) {
-    if (!st.host_cells || cells <= st.host_cells) return true;
-    error = "conversation snapshot: K/V exceeds committed host memory";
-    return false;
+// writes at the current allocation (both growable host KV and Hybrid Elastic VMM metadata),
+// even when max_cells describes a much larger logical session.
+bool backed(const QsaState& st, int64_t cells, int64_t upto, bool index, size_t pooled_bytes, std::string& error) {
+    if (st.host_cells && cells > st.host_cells) {
+        error = "conversation snapshot: K/V exceeds committed host memory";
+        return false;
+    }
+    if (index && upto > 0 && st.meta_cells && upto > st.meta_cells) {
+        error = "conversation snapshot: indexer exceeds mapped VMM metadata";
+        return false;
+    }
+    if (index && pooled_bytes > 0 && st.hybrid_elastic && pooled_bytes > st.idx_pooled_allocation_bytes) {
+        error = "conversation snapshot: indexer exceeds mapped VMM allocation";
+        return false;
+    }
+    return true;
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error, bool access = true) {
-    if (access && !backed(st, l.cells, error)) return false;
+    if (access && !backed(st, l.cells, upto, l.pooled > 0, l.pooled, error)) return false;
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -121,7 +132,9 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
     }
     if (st.kv_mode == 1) {
         const auto& m = st.map;
-        if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
+        if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots ||
+            st.active_slots < 0 || st.active_slots > st.n_slots ||
+            !m.page_table || !m.slot_block ||
             !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot) {
             error = "conversation snapshot: invalid streaming map";
             return false;
@@ -537,13 +550,18 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     static const bool on = [] { const char* e = std::getenv("STRATA_KV_COPY_RESIDENT"); return e != nullptr && e[0] != '\0' && e[0] != '0'; }();
     const auto& mf = from.map;
     const auto& mt = to.map;
+    const int64_t from_active = from.active_slots > 0 ? from.active_slots : from.n_slots;
+    const int64_t to_active = to.active_slots > 0 ? to.active_slots : to.n_slots;
     if (!on || from.kv_mode != 1 || to.kv_mode != 1 || from.n_slots != to.n_slots || mf.n_slots != mt.n_slots ||
-        mf.n_blocks != mt.n_blocks || mf.n_slots <= 0 || !mf.page_table || !mt.page_table || !mf.slot_block ||
+        mf.n_blocks != mt.n_blocks || mf.n_slots <= 0 ||
+        from_active != to_active || from_active <= 0 || from_active > from.n_slots || from_active > mf.n_slots ||
+        !mf.page_table || !mt.page_table || !mf.slot_block ||
         !mt.slot_block || !mf.slot_stamp || !mt.slot_stamp || !mf.slot_ref || !mt.slot_ref || !mf.ctl || !mt.ctl)
         return true;
     const auto s = strata::kernels::qsa_real_shapes();
     Layout lr{};
-    if (!layout(from, g, from.n_slots * s.page_size, false, lr, error)) return false;   // the slots' pages: n_slots pages a pool
+    // Respect live mapped active_slots under Hybrid Elastic VMM; never touch unmapped [active_slots, max_vram_slots).
+    if (!layout(from, g, from_active * s.page_size, false, lr, error)) return false;
     const auto src = pools(from, true);
     const auto dst = pools(to, true);
     const std::array<size_t,4> sizes = {lr.data, lr.value_data, lr.scales, lr.value_scales};
@@ -557,11 +575,11 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     };
     for (size_t i = 0; i < sizes.size(); ++i)
         if (sizes[i] && !put(dst[i], src[i], sizes[i])) return false;
-    const size_t per_slot = (size_t) mf.n_slots * sizeof(int32_t);
+    const size_t per_slot = (size_t) from_active * sizeof(int32_t);
     if (!put(mt.page_table, mf.page_table, (size_t) mf.n_blocks * sizeof(int32_t)) ||
         !put(mt.slot_block, mf.slot_block, per_slot) || !put(mt.slot_stamp, mf.slot_stamp, per_slot) ||
         !put(mt.slot_ref, mf.slot_ref, per_slot) ||
-        !put(mt.ctl, mf.ctl, 4 * sizeof(int32_t)))   // the epoch, the clock hand, the last call's misses and overflow
+        !put(mt.ctl, mf.ctl, 4 * sizeof(int32_t)))   // the epoch, the clock hand, the last call's misses and overflow (preserves ctl[kKvCtlActiveSlots])
         return false;
     copied = true;
     return true;
@@ -612,7 +630,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
-    if (!conversation_kv_validate(image, st, g, upto, index, error) || !backed(st, image.cells, error)) return false;
+    if (!conversation_kv_validate(image, st, g, upto, index, error) ||
+        !backed(st, image.cells, upto, index, image.pooled.size(), error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     std::array<size_t,5> sizes{}, off{};
@@ -964,7 +983,8 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     conversation_park_join();
-    if (!conversation_kv_validate(image, st, g, upto, index, error) || !backed(st, image.cells, error)) return false;
+    if (!conversation_kv_validate(image, st, g, upto, index, error) ||
+        !backed(st, image.cells, upto, index, image.pooled.size(), error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {

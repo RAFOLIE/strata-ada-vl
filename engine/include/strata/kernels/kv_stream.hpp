@@ -80,19 +80,40 @@ struct KvStreamMap {
     int32_t* slot_block = nullptr;  ///< (n_slots,) slot -> block, or -1
     int32_t* slot_stamp = nullptr;  ///< (n_slots,) the resolve epoch that last used the slot
     int32_t* slot_ref = nullptr;    ///< (n_slots,) clock reference bit
-    int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters
+    int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters, active_slots
     int32_t* miss_block = nullptr;  ///< (n_slots,)
     int32_t* miss_slot = nullptr;   ///< (n_slots,)
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
 };
 
-inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] active_slots (0 = m.n_slots)
+inline constexpr int kKvCtlActiveSlots = 10;
+inline constexpr int kKvStreamMinSlots = 1024;   ///< resolve block width RT; nonzero active_slots must be in [1024, m.n_slots]
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
-/// Every block evicted: page table all -1, slots free, counters zero.
+/// Every block evicted: page table all -1, slots free, counters zero. Preserves `ctl[kKvCtlActiveSlots]` so
+/// mid-session / snapshot resets keep the live elastic VRAM slot window intact (state init must call
+/// `kv_stream_set_active_slots` once to initialize `ctl[kKvCtlActiveSlots]`).
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+
+/// Set the live active-slot window in `m.ctl[kKvCtlActiveSlots]` (`0` = fall back to `m.n_slots`, else
+/// `[kKvStreamMinSlots, m.n_slots]`). Async on `stream`. Use once at state init and after `kv_stream_reset`
+/// when resizing a cleared state without mid-session eviction.
+void kv_stream_set_active_slots(const KvStreamMap& m, int active_slots, void* stream);
+
+/// Expose newly mapped VRAM slots `[old_slots, new_slots)` mid-session: initializes metadata for the new range,
+/// preserves live slots in `[0, old_slots)` and the clock hand, and writes `ctl[kKvCtlActiveSlots] = new_slots`.
+/// Caller must map VMM backing for `[old_slots, new_slots)` BEFORE calling this.
+void kv_stream_grow_slots(const KvStreamMap& m, int old_slots, int new_slots, void* stream);
+
+/// Evict slots `[new_slots, old_slots)` mid-session before unmapping their VRAM backing: clears `page_table[b] = -1`
+/// for blocks resident in `[new_slots, old_slots)`, resets those slots' metadata, clamps `ctl[1] (hand) %= new_slots`,
+/// and writes `ctl[kKvCtlActiveSlots] = new_slots`. Resident blocks in `[0, new_slots)` stay intact; evicted blocks
+/// remain authoritative in the host copy and re-fetch cleanly on next resolve. Caller must quiesce before calling and
+/// synchronize `stream` before VMM-unmapping `[new_slots, old_slots)`.
+void kv_stream_shrink_slots(const KvStreamMap& m, int old_slots, int new_slots, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
@@ -141,6 +162,7 @@ struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;
     bool overflow = false;
     uint32_t overflow_count = 0;
+    int32_t active_slots = 0;
 };
 /// Synchronous read of the counters (debug and the end-of-request summary).
 KvStreamCounters kv_stream_counters(const KvStreamMap& m);

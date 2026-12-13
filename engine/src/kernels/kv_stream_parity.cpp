@@ -246,6 +246,445 @@ bool run(int fmt, bool redirected = false) {
     }
     return bad == 0;
 }
+
+// Exercise dynamic active_slots across 16K -> 32K -> 64K -> 128K -> 64K -> 32K -> 16K (4096..32768 slots)
+// using a single captured CUDA graph (zero recapture across every grow and shrink), poisoning shrunk VRAM slots
+// above active_slots so any stale/out-of-window access fails loudly, verifying retained < new_slots stay resident
+// (0 misses) while evicted >= new_slots re-fetch cleanly from host with 0-ULP bitwise parity.
+bool run_elastic_ladder() {
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t N = 140000, n_blocks = (N + 3) / 4;
+    constexpr int kS16 = 4096, kS32 = 8192, kS64 = 16384, kS128 = 32768;
+    const int64_t max_slots = kS128;
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    constexpr int GRAPH_NQ = 4, MAX_NQ = 8;   // 7 == kv_resolve_batch(4096, 2048, 4) fits in MAX_NQ
+    const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
+    const int64_t page_rows = H * s.page_size;
+    const size_t code_per_slot = (size_t) (page_rows * D);
+    const size_t scale_per_slot = (size_t) (page_rows * (D / k::KV_Q8_GROUP) * 2);
+
+    std::mt19937 rng(8088);
+    std::normal_distribution<float> nd(0.f, 1.f);
+
+    cudaStream_t cs = nullptr;
+    ck(cudaStreamCreate(&cs), "elastic stream");
+
+    Pools ref, slots;
+    ref.alloc(n_blocks, s, k::kKvInt8, false);
+    slots.alloc(max_slots, s, k::kKvInt8, false);
+
+    // Track raw host pointers for clean cudaFreeHost teardown.
+    k::KvHostPools host_p{};
+    std::vector<void*> host_allocs;
+    auto halloc_tracked = [&](size_t bytes) -> void* {
+        void* h = nullptr;
+        void* d = nullptr;
+        ck(cudaHostAlloc(&h, bytes + 64, cudaHostAllocMapped), "elastic hostalloc");
+        std::memset(h, 0, bytes + 64);
+        ck(cudaHostGetDevicePointer(&d, h, 0), "elastic devptr");
+        host_allocs.push_back(h);
+        return d;
+    };
+    const size_t hrows = (size_t) n_blocks * page_rows;
+    host_p.k_q = (int8_t*) halloc_tracked(hrows * (size_t) D);
+    host_p.v_q = (int8_t*) halloc_tracked(hrows * (size_t) D);
+    host_p.k_scale = (uint16_t*) halloc_tracked(hrows * (size_t) (D / k::KV_Q8_GROUP) * 2);
+    host_p.v_scale = (uint16_t*) halloc_tracked(hrows * (size_t) (D / k::KV_Q8_GROUP) * 2);
+
+    int32_t* ident = dalloc<int32_t>(n_blocks);
+    {
+        std::vector<int32_t> t((size_t) n_blocks);
+        for (int64_t i = 0; i < n_blocks; ++i) t[(size_t) i] = (int32_t) i;
+        ck(cudaMemcpy(ident, t.data(), (size_t) n_blocks * 4, cudaMemcpyHostToDevice), "elastic ident");
+    }
+
+    k::KvStreamMap m;
+    m.page_table = dalloc<int32_t>(n_blocks);
+    m.slot_block = dalloc<int32_t>(max_slots);
+    m.slot_stamp = dalloc<int32_t>(max_slots);
+    m.slot_ref = dalloc<int32_t>(max_slots);
+    m.miss_block = dalloc<int32_t>(max_slots);
+    m.miss_slot = dalloc<int32_t>(max_slots);
+    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+    m.n_blocks = n_blocks;
+    m.n_slots = max_slots;
+
+    int cur_slots = kS16;
+    k::kv_stream_set_active_slots(m, cur_slots, cs);
+    k::kv_stream_reset(m, cs);
+    ck(cudaStreamSynchronize(cs), "elastic init sync");
+
+    int bad = 0, batches = 0;
+    {
+        const k::KvStreamCounters c0 = k::kv_stream_counters(m);
+        if (c0.active_slots != cur_slots) {
+            std::fprintf(stderr, "  elastic: kv_stream_reset clobbered active_slots (%d != %d)\n",
+                         c0.active_slots, cur_slots);
+            ++bad;
+        }
+    }
+
+    constexpr int CHUNK = 1024;
+    float* d_kc = dalloc<float>((size_t) CHUNK * H * D);
+    float* d_vc = dalloc<float>((size_t) CHUNK * H * D);
+    int32_t* d_app_steps = dalloc<int32_t>((size_t) CHUNK * k::kStepCount);
+    int32_t* ids = dalloc<int32_t>((size_t) MAX_NQ * cap);
+    int32_t* steps = dalloc<int32_t>((size_t) MAX_NQ * k::kStepCount);
+    float* q = dalloc<float>((size_t) MAX_NQ * NH * D);
+    const uint64_t scr = k::qsa_decode_attn_scratch_floats(cap, s);
+    float* scratch = dalloc<float>((size_t) MAX_NQ * scr);
+    float* out_ref = dalloc<float>((size_t) MAX_NQ * NH * D);
+    float* out_str = dalloc<float>((size_t) MAX_NQ * NH * D);
+
+    std::vector<float> hkc((size_t) CHUNK * H * D), hvc((size_t) CHUNK * H * D);
+    std::vector<int32_t> happ((size_t) CHUNK * k::kStepCount);
+    std::vector<float> hq((size_t) MAX_NQ * NH * D), a((size_t) MAX_NQ * NH * D), b2((size_t) MAX_NQ * NH * D);
+    std::vector<int32_t> pt((size_t) n_blocks), sb((size_t) max_slots), ctl(k::kKvCtlInts);
+
+    // Capture ONE CUDA graph for GRAPH_NQ queries; never recapture across 16K <-> 32K <-> 64K <-> 128K!
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeGlobal), "elastic capture begin");
+    k::kv_stream_resolve(m, slots.attn(m.page_table), host_p, k::kKvInt8, ids, steps, GRAPH_NQ, cap, s, cs);
+    k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, GRAPH_NQ, cs);
+    ck(cudaStreamEndCapture(cs, &graph), "elastic capture end");
+    ck(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), "elastic graph instantiate");
+
+    auto poison_above = [&](int active) {
+        if (active >= (int) max_slots) return;
+        const size_t n_hi = (size_t) (max_slots - active);
+        ck(cudaMemsetAsync(slots.p.k_q + (size_t) active * code_per_slot, 0xA5, n_hi * code_per_slot, cs), "poison k_q");
+        ck(cudaMemsetAsync(slots.p.v_q + (size_t) active * code_per_slot, 0xA5, n_hi * code_per_slot, cs), "poison v_q");
+        ck(cudaMemsetAsync(slots.p.k_scale + (size_t) active * (scale_per_slot / 2), 0xA5, n_hi * scale_per_slot, cs), "poison k_scale");
+        ck(cudaMemsetAsync(slots.p.v_scale + (size_t) active * (scale_per_slot / 2), 0xA5, n_hi * scale_per_slot, cs), "poison v_scale");
+        ck(cudaStreamSynchronize(cs), "poison sync");
+    };
+    poison_above(cur_slots);
+
+    int64_t n_written = 0;
+    auto append_to = [&](int64_t target) {
+        const int cur_stride = (int) (H * D);
+        while (n_written < target) {
+            const int n_tok = (int) std::min<int64_t>(CHUNK, target - n_written);
+            for (int t = 0; t < n_tok; ++t) {
+                const int64_t pos = n_written + t;
+                const float scale = (pos % 17 == 0) ? 30.f : 1.f;
+                for (int64_t j = 0; j < H * D; ++j) {
+                    hkc[(size_t) t * H * D + (size_t) j] = nd(rng) * scale;
+                    hvc[(size_t) t * H * D + (size_t) j] = nd(rng);
+                }
+                happ[(size_t) t * 4 + 0] = (int32_t) pos;
+                happ[(size_t) t * 4 + 1] = (int32_t) (pos + 1);
+                happ[(size_t) t * 4 + 2] = (int32_t) ((pos + 1) / 4);
+                happ[(size_t) t * 4 + 3] = 0;
+            }
+            ck(cudaMemcpyAsync(d_kc, hkc.data(), (size_t) n_tok * H * D * 4, cudaMemcpyHostToDevice, cs), "app k");
+            ck(cudaMemcpyAsync(d_vc, hvc.data(), (size_t) n_tok * H * D * 4, cudaMemcpyHostToDevice, cs), "app v");
+            ck(cudaMemcpyAsync(d_app_steps, happ.data(), (size_t) n_tok * 16, cudaMemcpyHostToDevice, cs), "app steps");
+            k::kv_append_q8_steps(ref.p.k_q, ref.p.v_q, ref.p.k_scale, ref.p.v_scale, ident,
+                                  d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, n_tok, s, cs, nullptr);
+            k::kv_append_q8_steps(slots.p.k_q, slots.p.v_q, slots.p.k_scale, slots.p.v_scale, m.page_table,
+                                  d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, n_tok, s, cs, &host_p);
+            n_written += n_tok;
+        }
+        ck(cudaStreamSynchronize(cs), "append sync");
+    };
+
+    auto verify_map = [&](int active, const char* tag, int64_t* out_resident = nullptr,
+                          int64_t* out_high = nullptr, int high_lo = 0) {
+        ck(cudaMemcpy(pt.data(), m.page_table, (size_t) n_blocks * 4, cudaMemcpyDeviceToHost), "verify pt");
+        ck(cudaMemcpy(sb.data(), m.slot_block, (size_t) max_slots * 4, cudaMemcpyDeviceToHost), "verify sb");
+        ck(cudaMemcpy(ctl.data(), m.ctl, (size_t) k::kKvCtlInts * 4, cudaMemcpyDeviceToHost), "verify ctl");
+        if (ctl[k::kKvCtlActiveSlots] != active) {
+            if (bad++ < 10) std::fprintf(stderr, "  elastic %s: ctl[active]=%d != %d\n", tag, ctl[k::kKvCtlActiveSlots], active);
+        }
+        if (ctl[1] < 0 || ctl[1] >= active) {
+            if (bad++ < 10) std::fprintf(stderr, "  elastic %s: hand=%d out of [0,%d)\n", tag, ctl[1], active);
+        }
+        if (ctl[3] != 0) {
+            if (bad++ < 10) std::fprintf(stderr, "  elastic %s: overflow=%d\n", tag, ctl[3]);
+        }
+        int64_t res = 0, hi = 0;
+        for (int64_t bk = 0; bk < n_blocks; ++bk) {
+            const int32_t sl = pt[(size_t) bk];
+            if (sl < -1 || sl >= active || (sl >= 0 && sb[(size_t) sl] != bk)) {
+                if (bad++ < 10) std::fprintf(stderr, "  elastic %s: pt[%lld]=%d invalid for active=%d\n",
+                                             tag, (long long) bk, sl, active);
+                break;
+            }
+            if (sl >= 0) {
+                ++res;
+                if (sl >= high_lo) ++hi;
+            }
+        }
+        for (int64_t sl = 0; sl < active; ++sl) {
+            const int32_t bk = sb[(size_t) sl];
+            if (bk < -1 || bk >= n_blocks || (bk >= 0 && pt[(size_t) bk] != sl)) {
+                if (bad++ < 10) std::fprintf(stderr, "  elastic %s: sb[%lld]=%d mismatch\n", tag, (long long) sl, bk);
+                break;
+            }
+        }
+        for (int64_t sl = active; sl < max_slots; ++sl) {
+            if (sb[(size_t) sl] != -1) {
+                if (bad++ < 10) std::fprintf(stderr, "  elastic %s: stale sb[%lld]=%d above active=%d\n",
+                                             tag, (long long) sl, sb[(size_t) sl], active);
+                break;
+            }
+        }
+        if (out_resident) *out_resident = res;
+        if (out_high) *out_high = hi;
+    };
+
+    auto cells_for_blocks = [&](const std::vector<int32_t>& blocks, int64_t n_kv) -> std::vector<int32_t> {
+        std::vector<int32_t> b = blocks;
+        std::sort(b.begin(), b.end());
+        b.erase(std::unique(b.begin(), b.end()), b.end());
+        std::vector<int32_t> out;
+        out.reserve(b.size() * 4);
+        for (int32_t bk : b) {
+            for (int i = 0; i < 4; ++i) {
+                const int64_t c = (int64_t) bk * 4 + i;
+                if (c < n_kv && (int64_t) out.size() < cap) out.push_back((int32_t) c);
+            }
+        }
+        return out;
+    };
+
+    auto run_queries = [&](const std::vector<std::vector<int32_t>>& q_ids, bool use_graph, bool use_groups,
+                           const char* tag) {
+        const int n_q = (int) q_ids.size();
+        std::vector<int32_t> hids((size_t) n_q * cap, 0), hst((size_t) n_q * 4, 0);
+        for (int t = 0; t < n_q; ++t) {
+            const auto& sel = q_ids[(size_t) t];
+            const int64_t p = n_written - 1, n_kv = n_written;
+            std::copy(sel.begin(), sel.end(), hids.begin() + (size_t) t * cap);
+            hst[(size_t) t * 4 + 0] = (int32_t) p;
+            hst[(size_t) t * 4 + 1] = (int32_t) n_kv;
+            hst[(size_t) t * 4 + 2] = (int32_t) (n_kv / 4);
+            hst[(size_t) t * 4 + 3] = (int32_t) sel.size();
+        }
+        for (int64_t i = 0; i < (int64_t) n_q * NH * D; ++i) hq[(size_t) i] = nd(rng);
+        ck(cudaMemcpyAsync(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice, cs), "el ids");
+        ck(cudaMemcpyAsync(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice, cs), "el steps");
+        ck(cudaMemcpyAsync(q, hq.data(), (size_t) n_q * NH * D * 4, cudaMemcpyHostToDevice, cs), "el q");
+        k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, cs);
+        if (use_graph) {
+            ck(cudaGraphLaunch(graph_exec, cs), "el graph launch");
+        } else if (use_groups) {
+            k::KvResolveGroups rg{};
+            rg.map[0] = m;
+            rg.slots[0] = slots.attn(m.page_table);
+            rg.host[0] = host_p;
+            rg.fmt[0] = k::kKvInt8;
+            rg.first[0] = 0;
+            rg.ntok[0] = n_q;
+            rg.ng = 1;
+            k::kv_stream_resolve_groups(rg, ids, steps, cap, s, cs);
+            k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, cs);
+        } else {
+            k::kv_stream_resolve(m, slots.attn(m.page_table), host_p, k::kKvInt8, ids, steps, n_q, cap, s, cs);
+            k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, cs);
+        }
+        ck(cudaStreamSynchronize(cs), "el batch sync");
+        ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "el a");
+        ck(cudaMemcpy(b2.data(), out_str, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "el b");
+        if (std::memcmp(a.data(), b2.data(), (size_t) n_q * NH * D * 4) != 0) {
+            if (bad++ < 10) std::fprintf(stderr, "  elastic %s: bitwise attention mismatch (active=%d, n_q=%d)\n",
+                                         tag, cur_slots, n_q);
+        }
+        ++batches;
+    };
+
+    auto run_sweep_and_random = [&](int n_rand, const char* tag) {
+        const int64_t live_blocks = n_written / 4;
+        const int64_t b_per_q = cap / 4;   // 512 blocks per query
+        // Deterministic sweep across live blocks to populate every active slot.
+        for (int64_t b0 = 0; b0 < live_blocks; b0 += (int64_t) GRAPH_NQ * b_per_q) {
+            std::vector<std::vector<int32_t>> q_ids(GRAPH_NQ);
+            for (int t = 0; t < GRAPH_NQ; ++t) {
+                const int64_t qb = (b0 + (int64_t) t * b_per_q) % live_blocks;
+                std::vector<int32_t> blks;
+                blks.reserve((size_t) b_per_q);
+                for (int64_t k0 = 0; k0 < b_per_q && qb + k0 < live_blocks; ++k0) blks.push_back((int32_t) (qb + k0));
+                if (blks.empty()) blks.push_back(0);
+                q_ids[(size_t) t] = cells_for_blocks(blks, n_written);
+            }
+            run_queries(q_ids, true, false, tag);
+        }
+        for (int r = 0; r < n_rand; ++r) {
+            std::vector<std::vector<int32_t>> q_ids(GRAPH_NQ);
+            for (int t = 0; t < GRAPH_NQ; ++t)
+                q_ids[(size_t) t] = selection(n_written, std::min<int64_t>(n_written, cap), rng);
+            run_queries(q_ids, true, false, tag);
+        }
+        verify_map(cur_slots, tag);
+    };
+
+    auto do_grow = [&](int next_slots, int64_t target_cells, const char* tag) {
+        int64_t res_before = 0;
+        verify_map(cur_slots, tag, &res_before);
+        const int prev_slots = cur_slots;
+        // Clear poison on the newly mapped [prev_slots, next_slots) range BEFORE exposing slots (matching VMM order).
+        const size_t n_new = (size_t) (next_slots - prev_slots);
+        ck(cudaMemsetAsync(slots.p.k_q + (size_t) prev_slots * code_per_slot, 0, n_new * code_per_slot, cs), "grow zero k");
+        ck(cudaMemsetAsync(slots.p.v_q + (size_t) prev_slots * code_per_slot, 0, n_new * code_per_slot, cs), "grow zero v");
+        ck(cudaMemsetAsync(slots.p.k_scale + (size_t) prev_slots * (scale_per_slot / 2), 0, n_new * scale_per_slot, cs), "grow zero ks");
+        ck(cudaMemsetAsync(slots.p.v_scale + (size_t) prev_slots * (scale_per_slot / 2), 0, n_new * scale_per_slot, cs), "grow zero vs");
+        k::kv_stream_grow_slots(m, prev_slots, next_slots, cs);
+        ck(cudaStreamSynchronize(cs), "grow sync");
+        cur_slots = next_slots;
+        int64_t res_after = 0;
+        verify_map(cur_slots, tag, &res_after);
+        if (res_after != res_before) {
+            if (bad++ < 10) std::fprintf(stderr, "  elastic %s: grow changed resident count %lld -> %lld\n",
+                                         tag, (long long) res_before, (long long) res_after);
+        }
+        append_to(target_cells);
+        run_sweep_and_random(6, tag);
+        int64_t res_end = 0, hi_used = 0;
+        verify_map(cur_slots, tag, &res_end, &hi_used, prev_slots);
+        if (hi_used == 0) {
+            if (bad++ < 10) std::fprintf(stderr, "  elastic %s: newly grown slots [%d,%d) never populated\n",
+                                         tag, prev_slots, cur_slots);
+        }
+    };
+
+    auto do_shrink = [&](int next_slots, int64_t append_target, const char* tag) {
+        // Snapshot residency before mid-session shrink.
+        ck(cudaMemcpy(pt.data(), m.page_table, (size_t) n_blocks * 4, cudaMemcpyDeviceToHost), "shrink pt_before");
+        std::vector<int32_t> pt_before = pt;
+        std::vector<int32_t> retained, evicted;
+        for (int64_t bk = 0; bk < n_written / 4; ++bk) {
+            const int32_t sl = pt_before[(size_t) bk];
+            if (sl >= 0 && sl < next_slots && retained.size() < 256) retained.push_back((int32_t) bk);
+            else if (sl >= next_slots && sl < cur_slots && evicted.size() < 256) evicted.push_back((int32_t) bk);
+        }
+        if (retained.empty() || evicted.empty()) {
+            if (bad++ < 10) std::fprintf(stderr, "  elastic %s: expected non-empty retained (%zu) & evicted (%zu)\n",
+                                         tag, retained.size(), evicted.size());
+        }
+        k::kv_stream_shrink_slots(m, cur_slots, next_slots, cs);
+        ck(cudaStreamSynchronize(cs), "shrink sync");
+        cur_slots = next_slots;
+        poison_above(cur_slots);
+        verify_map(cur_slots, tag);
+        for (int32_t bk : retained) {
+            if (pt[(size_t) bk] != pt_before[(size_t) bk]) {
+                if (bad++ < 10) std::fprintf(stderr, "  elastic %s: retained block %d moved %d -> %d\n",
+                                             tag, bk, pt_before[(size_t) bk], pt[(size_t) bk]);
+                break;
+            }
+        }
+        for (int32_t bk : evicted) {
+            if (pt[(size_t) bk] != -1) {
+                if (bad++ < 10) std::fprintf(stderr, "  elastic %s: evicted block %d still mapped to %d\n",
+                                             tag, bk, pt[(size_t) bk]);
+                break;
+            }
+        }
+        // 1) Query retained blocks only: MUST be 0 new misses and bitwise identical!
+        if (!retained.empty()) {
+            const uint64_t misses_before = k::kv_stream_counters(m).misses;
+            std::vector<std::vector<int32_t>> q_ret = {cells_for_blocks(retained, n_written)};
+            run_queries(q_ret, false, false, tag);
+            const uint64_t misses_after = k::kv_stream_counters(m).misses;
+            if (misses_after != misses_before) {
+                if (bad++ < 10) std::fprintf(stderr, "  elastic %s: retained blocks missed (%llu -> %llu)\n",
+                                             tag, (unsigned long long) misses_before, (unsigned long long) misses_after);
+            }
+        }
+        // 2) Append new cells mid-session after shrink (writes host + only resident < new_slots).
+        append_to(append_target);
+        // 3) Query evicted blocks via the SAME captured CUDA graph: MUST re-fetch from host with 0-ULP parity!
+        if (!evicted.empty()) {
+            const uint64_t misses_before = k::kv_stream_counters(m).misses;
+            std::vector<std::vector<int32_t>> q_ev(GRAPH_NQ);
+            q_ev[0] = cells_for_blocks(evicted, n_written);
+            for (int t = 1; t < GRAPH_NQ; ++t)
+                q_ev[(size_t) t] = selection(n_written, std::min<int64_t>(n_written, cap), rng);
+            run_queries(q_ev, true, false, tag);
+            const uint64_t misses_after = k::kv_stream_counters(m).misses;
+            if (misses_after < misses_before + (uint64_t) evicted.size()) {
+                if (bad++ < 10) std::fprintf(stderr, "  elastic %s: evicted blocks did not re-fetch (%llu -> %llu, expected +%zu)\n",
+                                             tag, (unsigned long long) misses_before, (unsigned long long) misses_after,
+                                             evicted.size());
+            }
+        }
+        for (int r = 0; r < 6; ++r) {
+            std::vector<std::vector<int32_t>> q_ids(GRAPH_NQ);
+            for (int t = 0; t < GRAPH_NQ; ++t)
+                q_ids[(size_t) t] = selection(n_written, std::min<int64_t>(n_written, cap), rng);
+            run_queries(q_ids, true, false, tag);
+        }
+        verify_map(cur_slots, tag);
+    };
+
+    // Stage 0: 16K (4096 slots)
+    append_to(20000);
+    run_sweep_and_random(6, "16K");
+    // Boundary test: n_q = 7 == kv_resolve_batch(4096, 2048, 4)
+    {
+        std::vector<std::vector<int32_t>> q7(7);
+        for (int t = 0; t < 7; ++t) q7[(size_t) t] = selection(n_written, std::min<int64_t>(n_written, cap), rng);
+        run_queries(q7, false, false, "16K_nq7");
+        verify_map(cur_slots, "16K_nq7");
+    }
+
+    // Stages 1-3: GROW 16K -> 32K -> 64K -> 128K
+    do_grow(kS32, 40000, "grow_32K");
+    do_grow(kS64, 76000, "grow_64K");
+    do_grow(kS128, 136000, "grow_128K");
+
+    // Stages 4-6: MID-SESSION SHRINK 128K -> 64K -> 32K -> 16K (includes unaligned tail-block completion across shrinks)
+    do_shrink(kS64, 137003, "shrink_64K");
+    do_shrink(kS32, 138003, "shrink_32K");
+    do_shrink(kS16, 140000, "shrink_16K");
+
+    // Verify kv_stream_resolve_groups respects active_slots=4096 while [4096, 32768) is poisoned!
+    {
+        std::vector<std::vector<int32_t>> qg(GRAPH_NQ);
+        for (int t = 0; t < GRAPH_NQ; ++t) qg[(size_t) t] = selection(n_written, std::min<int64_t>(n_written, cap), rng);
+        run_queries(qg, false, true, "groups_16K");
+        verify_map(cur_slots, "groups_16K");
+    }
+
+    // Stage 7: kv_stream_reset preserves ctl[kKvCtlActiveSlots] == 4096; graph replay still stays within [0, 4096)!
+    k::kv_stream_reset(m, cs);
+    ck(cudaStreamSynchronize(cs), "post-shrink reset sync");
+    verify_map(cur_slots, "post_reset_16K");
+    for (int r = 0; r < 4; ++r) {
+        std::vector<std::vector<int32_t>> q_ids(GRAPH_NQ);
+        for (int t = 0; t < GRAPH_NQ; ++t) q_ids[(size_t) t] = selection(n_written, std::min<int64_t>(n_written, cap), rng);
+        run_queries(q_ids, true, false, "post_reset_graph_16K");
+    }
+    verify_map(cur_slots, "post_reset_graph_16K");
+
+    // Legacy fallback: active_slots = 0 -> falls back to m.n_slots (32768)
+    k::kv_stream_set_active_slots(m, 0, cs);
+    ck(cudaStreamSynchronize(cs), "fallback 0 sync");
+    const k::KvStreamCounters c_end = k::kv_stream_counters(m);
+    if (c_end.active_slots != (int32_t) max_slots || c_end.overflow || c_end.overflow_count != 0) {
+        std::fprintf(stderr, "  elastic: fallback active_slots=%d (want %lld) overflow=%d\n",
+                     c_end.active_slots, (long long) max_slots, (int) c_end.overflow);
+        ++bad;
+    }
+
+    std::printf("  elastic 16K->32K->64K->128K->64K->32K->16K (1 CUDA graph, 0 recaptures): %d batches, %d failures\n",
+                batches, bad);
+
+    ck(cudaGraphExecDestroy(graph_exec), "destroy graph_exec");
+    ck(cudaGraphDestroy(graph), "destroy graph");
+    ck(cudaStreamDestroy(cs), "destroy stream");
+    auto dfree = [](void* p) { if (p) cudaFree(p); };
+    dfree(ref.p.k_q); dfree(ref.p.v_q); dfree(ref.p.k_scale); dfree(ref.p.v_scale);
+    dfree(slots.p.k_q); dfree(slots.p.v_q); dfree(slots.p.k_scale); dfree(slots.p.v_scale);
+    for (void* h : host_allocs) cudaFreeHost(h);
+    dfree(ident); dfree(m.page_table); dfree(m.slot_block); dfree(m.slot_stamp); dfree(m.slot_ref);
+    dfree(m.miss_block); dfree(m.miss_slot); dfree(m.ctl);
+    dfree(d_kc); dfree(d_vc); dfree(d_app_steps); dfree(ids); dfree(steps); dfree(q);
+    dfree(scratch); dfree(out_ref); dfree(out_str);
+    return bad == 0;
+}
 }  // namespace
 
 int main() {
@@ -255,6 +694,7 @@ int main() {
 #if defined(_WIN32) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
     if (!run(k::kKvInt8, true)) ++g_fail;
 #endif
+    if (!run_elastic_ladder()) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

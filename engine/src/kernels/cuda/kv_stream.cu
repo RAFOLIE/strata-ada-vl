@@ -21,6 +21,7 @@ void check(const char* what) {
 }
 
 constexpr int RT = 1024;   // the resolve block
+static_assert(RT == kKvStreamMinSlots, "kKvStreamMinSlots must match resolve block size RT");
 
 // The per-block byte runs of the (up to four) pool arrays: block b of array i is bytes [b * len, (b + 1) * len).
 struct Runs {
@@ -117,8 +118,11 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int need = s_nmiss;
+    const int ctl_active = m.ctl[kKvCtlActiveSlots];
+    const int n = (ctl_active >= RT && ctl_active <= (int) m.n_slots) ? ctl_active : (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
+    if (hand < 0 || hand >= n) hand = (hand >= 0) ? (hand % n) : 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
         const bool mine = m.slot_stamp[j] == epoch;
@@ -244,7 +248,45 @@ __global__ void reset_kernel(KvStreamMap m) {
         m.slot_stamp[i] = -1;
         m.slot_ref[i] = 0;
     }
-    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+    if (i0 < kKvCtlInts && i0 != kKvCtlActiveSlots) m.ctl[i0] = 0;
+}
+
+__global__ void __launch_bounds__(1) set_active_slots_kernel(int32_t* ctl, int active_slots) {
+    ctl[kKvCtlActiveSlots] = active_slots;
+}
+
+__global__ void __launch_bounds__(256) grow_slots_kernel(KvStreamMap m, int old_slots, int new_slots) {
+    for (int s = old_slots + (int) threadIdx.x; s < new_slots; s += (int) blockDim.x) {
+        m.slot_block[s] = -1;
+        m.slot_stamp[s] = -1;
+        m.slot_ref[s] = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int hand = m.ctl[1];
+        if (hand < 0 || hand >= new_slots) hand = (hand >= 0) ? (hand % new_slots) : 0;
+        m.ctl[1] = hand;
+        m.ctl[kKvCtlActiveSlots] = new_slots;
+    }
+}
+
+__global__ void __launch_bounds__(256) shrink_slots_kernel(KvStreamMap m, int old_slots, int new_slots) {
+    for (int s = new_slots + (int) threadIdx.x; s < old_slots; s += (int) blockDim.x) {
+        const int b = m.slot_block[s];
+        if (b >= 0 && (long long) b < m.n_blocks && m.page_table[b] == s) {
+            m.page_table[b] = -1;
+        }
+        m.slot_block[s] = -1;
+        m.slot_stamp[s] = -1;
+        m.slot_ref[s] = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int hand = m.ctl[1];
+        if (hand < 0) hand = 0;
+        m.ctl[1] = hand % new_slots;
+        m.ctl[kKvCtlActiveSlots] = new_slots;
+    }
 }
 
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
@@ -268,6 +310,48 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");
+}
+
+void kv_stream_set_active_slots(const KvStreamMap& m, int active_slots, void* stream) {
+    if (m.ctl == nullptr) {
+        std::fprintf(stderr, "kv_stream_set_active_slots: null ctl pointer\n");
+        std::exit(1);
+    }
+    if (active_slots != 0 && (active_slots < RT || (int64_t) active_slots > m.n_slots)) {
+        std::fprintf(stderr, "kv_stream_set_active_slots: invalid active_slots %d (must be 0 or in [%d, %lld])\n",
+                     active_slots, RT, (long long) m.n_slots);
+        std::exit(1);
+    }
+    set_active_slots_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(m.ctl, active_slots);
+    check("set_active_slots");
+}
+
+void kv_stream_grow_slots(const KvStreamMap& m, int old_slots, int new_slots, void* stream) {
+    if (!m.slot_block || !m.slot_stamp || !m.slot_ref || !m.ctl) {
+        std::fprintf(stderr, "kv_stream_grow_slots: null map pointer\n");
+        std::exit(1);
+    }
+    if (old_slots < 0 || new_slots < RT || old_slots > new_slots || (int64_t) new_slots > m.n_slots) {
+        std::fprintf(stderr, "kv_stream_grow_slots: invalid grow %d -> %d for n_slots=%lld (min %d)\n",
+                     old_slots, new_slots, (long long) m.n_slots, RT);
+        std::exit(1);
+    }
+    grow_slots_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(m, old_slots, new_slots);
+    check("grow_slots");
+}
+
+void kv_stream_shrink_slots(const KvStreamMap& m, int old_slots, int new_slots, void* stream) {
+    if (!m.page_table || !m.slot_block || !m.slot_stamp || !m.slot_ref || !m.ctl) {
+        std::fprintf(stderr, "kv_stream_shrink_slots: null map pointer\n");
+        std::exit(1);
+    }
+    if (new_slots < RT || old_slots < new_slots || (int64_t) old_slots > m.n_slots) {
+        std::fprintf(stderr, "kv_stream_shrink_slots: invalid shrink %d -> %d for n_slots=%lld (min %d)\n",
+                     old_slots, new_slots, (long long) m.n_slots, RT);
+        std::exit(1);
+    }
+    shrink_slots_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(m, old_slots, new_slots);
+    check("shrink_slots");
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
@@ -383,6 +467,8 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     r.calls = u[2];
     r.overflow = c[3] != 0;
     r.overflow_count = (uint32_t) c[3];
+    const int32_t act = c[kKvCtlActiveSlots];
+    r.active_slots = (act >= RT && (int64_t) act <= m.n_slots) ? act : (int32_t) m.n_slots;
     return r;
 }
 

@@ -240,6 +240,16 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// Strata v8 Hybrid Elastic 1M (Plan A: VMM idx_pooled + shared RoPE; Plan B: VMM k_q/v_q ElasticSlotPool).
+    /// Zero-initialized defaults preserve 100% legacy behavior when hybrid elastic mode is off.
+    bool hybrid_elastic = false;      ///< true when Plan A VMM metadata (idx_pooled + RoPE) backs this state
+    int64_t active_slots = 0;         ///< live mapped VRAM KV slots (kv_mode==1); 0 => legacy fallback to n_slots
+    int64_t max_vram_slots = 0;       ///< VA-reserved VRAM KV slot ceiling (== n_slots when kv_mode==1)
+    int64_t meta_cells = 0;           ///< currently mapped safe cell ceiling for idx_pooled (incl. spare row) + RoPE; 0 => max_cells
+    int64_t meta_max_cells = 0;       ///< full logical context ceiling for metadata VMM (= max_cells)
+    int32_t meta_vmm = -1;            ///< layer.cpp registry index for VMM idx_pooled (-1: arena-carved)
+    int32_t rope_vmm = -1;            ///< layer.cpp registry index for shared VMM RoPE cos/sin (-1: arena-carved)
+    int32_t slot_vmm = -1;            ///< layer.cpp registry index for VMM k_q/v_q ElasticSlotPool (-1: arena-carved / fixed 32K)
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
@@ -309,6 +319,49 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+
+/// Strata v8 Hybrid Elastic 1M (Plan A + Plan B, single-GPU streamed INT8 KV).
+/// Configure BEFORE `session_bytes()` / `session_init()` (alongside `ExpertCache::set_vmm(true)`).
+/// - `init_meta_cells`: initial mapped metadata capacity in cells (16383 => 1x 2 MiB chunk/array = 24 MiB total).
+/// - `init_vram_cells`: initial active VRAM KV window in cells (16384 for Milestone B; 32768 for Milestone A fixed 32K).
+/// - `max_vram_cells`:  reserved VRAM KV slot ceiling in cells (32768 = Milestone A fixed 32K; 131072 = default; 262144 = A/B).
+/// When `init_vram_cells >= max_vram_cells` (Milestone A), Plan A (idx_pooled + RoPE VMM) is active while k_q/v_q stay
+/// fixed at `max_vram_cells` in the session arena. When `init_vram_cells < max_vram_cells` (Plan B), k_q/v_q live in a
+/// per-layer VMM ElasticSlotPool (160 MiB / 16K across 10 layers) and k_scale/v_scale stay fixed in the session arena.
+void qsa_set_hybrid_elastic(bool enabled, int64_t init_meta_cells = 16383, int64_t init_vram_cells = 16384,
+                            int64_t max_vram_cells = 131072);
+bool qsa_hybrid_elastic();
+int64_t qsa_hybrid_max_vram_cells();
+int64_t qsa_hybrid_init_vram_cells();
+int64_t qsa_hybrid_init_meta_cells();
+
+/// Plan A: Elastic metadata (10-layer `idx_pooled` + shared YaRN `cos_tab`/`sin_tab`), 2 MiB VMM chunks.
+/// Operates on `states[0..n_states)` (deduplicating the shared RoPE table) and updates each state's `meta_cells`
+/// and `idx_pooled_allocation_bytes`. Precondition for grow/shrink: device is quiescent.
+int64_t qsa_meta_cells(const QsaState* states, int64_t n_states);
+int64_t qsa_meta_need(const QsaState* states, int64_t n_states, int64_t target_cells);
+bool qsa_meta_grow(QsaState* states, int64_t n_states, int64_t target_cells,
+                   const std::function<VmmChunk()>& take, void* stream = nullptr);
+int64_t qsa_meta_shrink(QsaState* states, int64_t n_states, int64_t target_cells,
+                        const std::function<void(VmmChunk)>& give);
+uint64_t qsa_meta_mapped_bytes(const QsaState* states, int64_t n_states);
+uint64_t qsa_meta_full_bytes(const QsaState* states, int64_t n_states);
+
+/// Plan B: Dynamic VRAM KV slots (`k_q`/`v_q` VMM ElasticSlotPool + `KvStreamMap::ctl[kKvCtlActiveSlots]`).
+/// Precondition for grow/shrink: device is quiescent.
+/// - `qsa_vram_slots_grow`: two-phase (maps & zeroes all layers' new chunks, then `kv_stream_grow_slots` + sync +
+///   updates `st.active_slots`).
+/// - `qsa_vram_slots_shrink`: `preserve_resident == true` runs `kv_stream_shrink_slots` (mid-session 256K->512K->1M
+///   tighten); `false` runs `kv_stream_reset` + `kv_stream_set_active_slots` (fresh/switched session), syncs, then
+///   unmaps `[target_slots, old_slots)` physical chunks -> `give`. Returns total VmmChunks handed to `give`.
+int64_t qsa_vram_active_slots(const QsaState* states, int64_t n_states);
+int64_t qsa_vram_slots_need(const QsaState* states, int64_t n_states, int64_t target_slots);
+bool qsa_vram_slots_grow(QsaState* states, int64_t n_states, int64_t target_slots,
+                         const std::function<VmmChunk()>& take, void* stream = nullptr);
+int64_t qsa_vram_slots_shrink(QsaState* states, int64_t n_states, int64_t target_slots, bool preserve_resident,
+                              const std::function<void(VmmChunk)>& give, void* stream = nullptr);
+uint64_t qsa_vram_slots_mapped_bytes(const QsaState* states, int64_t n_states);
+uint64_t qsa_vram_slots_full_bytes(const QsaState* states, int64_t n_states);
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.

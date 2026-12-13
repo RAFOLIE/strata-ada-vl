@@ -92,6 +92,23 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
     return true;
 }
 
+// Hybrid Elastic VMM metadata fence: structural validation runs before kvg_ensure,
+// while every actual device read/write of idx_pooled must stay within mapped chunks.
+bool indexer_mapped(const SessionState& ss, const ModelGeometry& g, size_t tokens, std::string& error) {
+    if (tokens == 0) return true;
+    const uint64_t block = (uint64_t) strata::kernels::qsa_real_shapes().idx_block;
+    size_t need_bytes = 0;
+    if (!product(need_bytes, {tokens / block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
+        return fail(error, "indexer row byte count overflow");
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+        const auto& st = owned(ss, j);
+        if ((st.meta_cells > 0 && tokens > (uint64_t) st.meta_cells) ||
+            (st.hybrid_elastic && need_bytes > st.idx_pooled_allocation_bytes))
+            return fail(error, "indexer exceeds mapped VMM metadata");
+    }
+    return true;
+}
+
 bool view_validate(const ConversationView& view, const SessionState& ss,
                    const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
@@ -446,7 +463,8 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     ss.ple_prev[1] = c.ids.size() >= 1 ? c.ids[c.ids.size() - 1] : -1;
     return true;
 #endif
-    if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
+    if (!conversation_checkpoint_validate(c, ss, g, error) ||
+        !indexer_mapped(ss, g, c.ids.size(), error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
@@ -494,7 +512,8 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     // the same places, through copy() like the restore (the private non-blocking stream, complete on return unless
     // `queued`: then the caller synchronizes the device).
     ConversationStateSizes zf, zt;
-    if (!checkpoint_targets(from, g, ids.size(), zf, error) || !checkpoint_targets(to, g, ids.size(), zt, error))
+    if (!checkpoint_targets(from, g, ids.size(), zf, error) || !checkpoint_targets(to, g, ids.size(), zt, error) ||
+        !indexer_mapped(to, g, ids.size(), error))
         return false;
     if (zf.gdn != zt.gdn || zf.tail != zt.tail || zf.dead != zt.dead || zf.block_pos != zt.block_pos ||
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
@@ -610,7 +629,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     conversation_park_join();                // the previous park's K/V DMA
     const auto p0 = now();
     size_t estimate = 0;
-    if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
+    if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) ||
+        !indexer_mapped(ss, g, view.ids.size(), error) || !sync(error)) return false;
     // Build into a new object so a failure cannot publish a partial snapshot.
     SavedConversation captured;
     captured.geometry = geometry_key(g);
@@ -743,7 +763,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                    const QsaState* draft, std::string& error) {
-    if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    if (!view_validate(view, ss, g, error) || !indexer_mapped(ss, g, view.ids.size(), error) || !sync(error)) return false;
     SavedConversation captured;
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
@@ -953,7 +973,8 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     conversation_checkpoint_join(image.live.gdn.data());
     for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
     conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
-    if (!conversation_snapshot_validate_restore(image, ss, g, draft, error)) return ConversationRestore::invalid;
+    if (!conversation_snapshot_validate_restore(image, ss, g, draft, error) ||
+        !indexer_mapped(ss, g, image.live.ids.size(), error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < owned_qsa(ss); ++j)
@@ -1027,6 +1048,22 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
     if (upto < 1 || upto > captured) {
         fail(error, "the borrowed prefix is not inside the parked conversation");
         return ConversationRestore::invalid;
+    }
+    if (!indexer_mapped(ss, g, (size_t) upto, error)) return ConversationRestore::invalid;
+    {
+        const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+        const int64_t cells = ((upto + page - 1) / page) * page;
+        for (size_t j = 0; j < owned_qsa(ss); ++j) {
+            const auto& st = owned(ss, j);
+            if (st.host_cells && cells > st.host_cells) {
+                fail(error, "K/V exceeds committed host memory");
+                return ConversationRestore::invalid;
+            }
+        }
+        if (draft && draft->host_cells && cells > draft->host_cells) {
+            fail(error, "K/V exceeds committed host memory");
+            return ConversationRestore::invalid;
+        }
     }
     if (!sync(error)) return ConversationRestore::transfer_failed;
     for (size_t j = 0; j < owned_qsa(ss); ++j)
