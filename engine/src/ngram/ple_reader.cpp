@@ -11,9 +11,14 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -41,25 +46,44 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// V10-A (STRATA_PLE_CLOCK_CACHE, default 1, 0 = legacy FIFO round-robin): 1-bit second-chance clock eviction
+/// in RowCache (128 KiB metadata for 1M rows) so long 244K-1M coding sessions do not evict hot Zipfian n-grams.
+bool ple_clock_cache_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_CLOCK_CACHE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+/// Set-associative row cache: 8 ways per set, 1-bit second-chance clock (or legacy round-robin) inside a set.
 struct RowCache {
     uint64_t sets = 0;
     uint64_t set_mask = 0;
     bool pow2 = false;
+    bool clock_evict = false;
     uint32_t rb = ROW_BYTES;        // bytes per row
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
     std::vector<uint8_t> next;      // per-set replacement pointer
+    std::unique_ptr<std::atomic<uint8_t>[]> ref_bits;  // per-set 8-bit reference mask (1 bit/way)
     uint64_t used = 0;
 
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
         sets = rows / WAYS;
         pow2 = sets > 0 && (sets & (sets - 1)) == 0;
         set_mask = pow2 ? (sets - 1) : 0;
+        clock_evict = sets > 0 && ple_clock_cache_enabled();
         rb = row_bytes;
         keys.assign(sets * WAYS, EMPTY);
         data.assign(sets * WAYS * rb, 0);
         next.assign(sets, 0);
+        if (clock_evict) {
+            ref_bits.reset(new std::atomic<uint8_t>[sets]);
+            for (uint64_t i = 0; i < sets; ++i) ref_bits[i].store(0u, std::memory_order_relaxed);
+        } else {
+            ref_bits.reset();
+        }
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
@@ -70,20 +94,63 @@ struct RowCache {
         const uint64_t h = mix(row);
         return pow2 ? (h & set_mask) : (h % sets);
     }
+    void prefetch_set(uint32_t row) const {
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+        if (sets == 0) return;
+        const uint64_t s = set_index(row);
+        _mm_prefetch(reinterpret_cast<const char*>(&keys[s * WAYS]), _MM_HINT_T0);
+        const uint32_t w = next[s];
+        _mm_prefetch(reinterpret_cast<const char*>(&data[(s * WAYS + w) * rb]), _MM_HINT_T0);
+#else
+        (void) row;
+#endif
+    }
     const uint8_t* find(uint32_t row) const {
         if (sets == 0) return nullptr;
         const uint64_t s = set_index(row);
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
+        const uint32_t* const k = &keys[s * WAYS];
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (k[w] == row) {
+                if (clock_evict) {
+                    const uint8_t bit = (uint8_t) (1u << w);
+                    if ((ref_bits[s].load(std::memory_order_relaxed) & bit) == 0u)
+                        ref_bits[s].fetch_or(bit, std::memory_order_relaxed);
+                }
+                return &data[(s * WAYS + w) * rb];
+            }
+        }
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;
+        if (sets == 0) return;
         const uint64_t s = set_index(row);
+        uint32_t* const k = &keys[s * WAYS];
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (k[w] == row) {
+                if (clock_evict) {
+                    const uint8_t bit = (uint8_t) (1u << w);
+                    const uint8_t cur = ref_bits[s].load(std::memory_order_relaxed);
+                    if ((cur & bit) == 0u) ref_bits[s].store((uint8_t) (cur | bit), std::memory_order_relaxed);
+                }
+                return;
+            }
+        }
         uint32_t w = next[s];
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
+        if (clock_evict && k[w] != EMPTY) {
+            uint8_t r = ref_bits[s].load(std::memory_order_relaxed);
+            for (uint32_t step = 0; step < WAYS; ++step) {
+                if (k[w] == EMPTY) break;
+                const uint8_t bit = (uint8_t) (1u << w);
+                if ((r & bit) == 0u) break;
+                r = (uint8_t) (r & (uint8_t) ~bit);
+                w = (w + 1u) & (WAYS - 1u);
+            }
+            r = (uint8_t) (r & (uint8_t) ~(1u << w));
+            ref_bits[s].store(r, std::memory_order_relaxed);
+        }
+        next[s] = (uint8_t) ((w + 1u) & (WAYS - 1u));
+        if (k[w] == EMPTY) ++used;
+        k[w] = row;
         std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
     }
 };
@@ -474,10 +541,14 @@ struct WinShardPool {
         }
         // Populate RowCache with unique newly fetched rows (sorted by first_page/row inside each shard)
         if (cache.sets > 0) {
+            constexpr size_t kPfDist = 8;
             for (int i = 0; i < k; ++i) {
                 const auto& misses = shards[(size_t) i].my_misses;
+                const size_t nm = misses.size();
                 uint32_t prev_row = EMPTY;
-                for (const BatchMiss& bm : misses) {
+                for (size_t m = 0; m < nm; ++m) {
+                    if (m + kPfDist < nm) cache.prefetch_set(misses[m + kPfDist].row);
+                    const BatchMiss& bm = misses[m];
                     if (bm.row == prev_row) continue;
                     prev_row = bm.row;
                     cache.insert(bm.row, bm.dst);
@@ -500,9 +571,24 @@ struct Job {
     uint64_t offset = 0;   // aligned file offset
     uint32_t length = 0;   // PAGE or 2 * PAGE (a row that straddles a page boundary)
     uint32_t ticket = 0;
-    std::vector<Use> uses;
+    Use inline_use{};      // inline fast path for single-row page reads (>99% of decode misses: 0 heap allocs)
+    bool has_inline = false;
+    std::vector<Use> extra_uses;
     double issued_us = 0;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
+
+    void add_use(const Use& u) {
+        if (!has_inline) {
+            inline_use = u;
+            has_inline = true;
+        } else {
+            extra_uses.push_back(u);
+        }
+    }
+    void clear_uses() {
+        has_inline = false;
+        extra_uses.clear();
+    }
 };
 
 struct Miss {
@@ -593,7 +679,7 @@ struct PleReader::Impl {
                     free_slots.push_back(s);
                     continue;
                 }
-                j.uses.clear();
+                j.clear_uses();
                 auto it = tickets.find(j.ticket);
                 if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
                 free_slots.push_back(s);
@@ -651,7 +737,7 @@ struct PleReader::Impl {
         if (!c.ok) {
             error = "PleReader: a table read failed";
             cancel_queued();
-            j.uses.clear();
+            j.clear_uses();
             auto it = tickets.find(j.ticket);
             if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
             free_slots.push_back(s);
@@ -661,24 +747,30 @@ struct PleReader::Impl {
         record_latency(now_us() - j.issued_us);
         stats.bytes += c.bytes;
         const uint8_t* buf = slot_buf(s);
-        for (const Use& u : j.uses) {
-            if (u.in_page + row_bytes > c.bytes) {
-                error = "PleReader: short read inside the table";
-                cancel_queued();
-                j.uses.clear();
-                auto it = tickets.find(j.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-                free_slots.push_back(s);
-                return false;
-            }
+        auto short_read_fail = [&]() -> bool {
+            error = "PleReader: short read inside the table";
+            cancel_queued();
+            j.clear_uses();
+            auto it = tickets.find(j.ticket);
+            if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+            free_slots.push_back(s);
+            return false;
+        };
+        if (j.has_inline && j.inline_use.in_page + row_bytes > c.bytes) return short_read_fail();
+        for (const Use& u : j.extra_uses) {
+            if (u.in_page + row_bytes > c.bytes) return short_read_fail();
         }
-        for (const Use& u : j.uses) {
+        if (j.has_inline) {
+            std::memcpy(j.inline_use.dst, buf + j.inline_use.in_page, row_bytes);
+            cache.insert(j.inline_use.row, buf + j.inline_use.in_page);
+        }
+        for (const Use& u : j.extra_uses) {
             std::memcpy(u.dst, buf + u.in_page, row_bytes);
             cache.insert(u.row, buf + u.in_page);
         }
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-        j.uses.clear();
+        j.clear_uses();
         free_slots.push_back(s);
         return error.empty() ? pump() : true;
     }
@@ -933,8 +1025,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             j.offset = first;
             j.length = length;
             j.ticket = id;
-            j.uses.reserve(end - k);
-            for (; k < end; ++k) j.uses.push_back(Use{misses[k].row, misses[k].in_page, misses[k].dst});
+            if (end - k > 1) j.extra_uses.reserve(end - k - 1);
+            for (; k < end; ++k) j.add_use(Use{misses[k].row, misses[k].in_page, misses[k].dst});
             m.queue.push_back(std::move(j));
             ++n_jobs;
         }
@@ -961,7 +1053,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             if (f != by_page.end()) {
                 Job& j = jobs[f->second];
                 j.length = std::max(j.length, length);
-                j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
+                j.add_use(Use{rows[i], (uint32_t) (at - first), dst});
                 ++m.stats.dedup_rows;
                 continue;
             }
@@ -970,7 +1062,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             j.offset = first;
             j.length = length;
             j.ticket = id;
-            j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
+            j.add_use(Use{rows[i], (uint32_t) (at - first), dst});
             jobs.push_back(std::move(j));
         }
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order.

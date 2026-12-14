@@ -28,8 +28,10 @@
 #include <vector>
 #include <stdexcept>
 
-#if defined(__AVX__) && !defined(__AVX2__)
+#if defined(__AVX2__) || (defined(__AVX__) && !defined(__AVX2__))
 #include <immintrin.h>
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
 #endif
 
 #if defined(_WIN32)
@@ -44,6 +46,16 @@ namespace strata::kernels {
 namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
+
+/// V10-A (STRATA_PLE_FAST, default 1, 0 = legacy): bit-exact SIMD BF16 widening, reusable gather_batch scratch
+/// buffers (eliminating per-chunk VirtualAlloc/zero-fault churn on 6-12 MiB BF16 chunks), and tuned thread threshold.
+bool ple_fast_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_FAST");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
 }  // namespace
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
@@ -191,10 +203,50 @@ void fp8_e4m3_dequant_row(const uint8_t* row, float scale, float* out160) {
     for (int j = 0; j < PLE_HEAD_DIM; ++j) out160[j] = kFp8.v[row[j]] * scale;
 }
 
+namespace {
+inline void bf16_dequant_row_fast(const uint8_t* row, float* out160) {
+#if defined(__AVX2__)
+    int j = 0;
+    for (; j + 8 <= PLE_HEAD_DIM; j += 8) {
+        const __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 2 * j));
+        const __m256i v32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(v16), 16);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out160 + j), v32);
+    }
+    for (; j < PLE_HEAD_DIM; ++j) {
+        const uint32_t bits = (uint32_t) row[2 * j] | ((uint32_t) row[2 * j + 1] << 8);
+        const uint32_t wide = bits << 16;
+        std::memcpy(out160 + j, &wide, sizeof wide);
+    }
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    const __m128i zero = _mm_setzero_si128();
+    int j = 0;
+    for (; j + 8 <= PLE_HEAD_DIM; j += 8) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 2 * j));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out160 + j), _mm_unpacklo_epi16(zero, v));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out160 + j + 4), _mm_unpackhi_epi16(zero, v));
+    }
+    for (; j < PLE_HEAD_DIM; ++j) {
+        const uint32_t bits = (uint32_t) row[2 * j] | ((uint32_t) row[2 * j + 1] << 8);
+        const uint32_t wide = bits << 16;
+        std::memcpy(out160 + j, &wide, sizeof wide);
+    }
+#else
+    for (int j = 0; j < PLE_HEAD_DIM; ++j) {
+        const uint32_t bits = (uint32_t) row[2 * j] | ((uint32_t) row[2 * j + 1] << 8);
+        const uint32_t wide = bits << 16;
+        std::memcpy(out160 + j, &wide, sizeof wide);
+    }
+#endif
+}
+}  // namespace
+
 void bf16_dequant_row(const uint8_t* row, float* out160) {
     // bfloat16 IS the top 16 bits of a float32, so widening is exact for every value, normal or not - no rounding,
-    // no clamp, no scale. Bytes are assembled little-endian explicitly rather than reinterpreted, so this is the
-    // same on a big-endian host.
+    // no clamp, no scale. Integer SIMD unpack/shift preserves every bit pattern including subnormals and sNaN.
+    if (ple_fast_enabled()) {
+        bf16_dequant_row_fast(row, out160);
+        return;
+    }
     for (int j = 0; j < PLE_HEAD_DIM; ++j) {
         const uint32_t bits = (uint32_t) row[2 * j] | ((uint32_t) row[2 * j + 1] << 8);
         const uint32_t wide = bits << 16;
@@ -308,6 +360,14 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    // Reusable gather_batch scratch buffers (STRATA_PLE_FAST=1, guarded by `mu`).
+    std::vector<uint32_t> g_unique_rows;
+    std::vector<uint32_t> g_row_map;
+    std::vector<uint32_t> g_ht_key;
+    std::vector<uint32_t> g_ht_val;
+    std::vector<uint32_t> g_ht_stamp;
+    uint32_t g_ht_gen = 0;
+    std::vector<uint8_t> g_raw;
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
@@ -613,6 +673,13 @@ void PleTable::close() {
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
+    std::vector<uint32_t>().swap(impl_->g_unique_rows);
+    std::vector<uint32_t>().swap(impl_->g_row_map);
+    std::vector<uint32_t>().swap(impl_->g_ht_key);
+    std::vector<uint32_t>().swap(impl_->g_ht_val);
+    std::vector<uint32_t>().swap(impl_->g_ht_stamp);
+    impl_->g_ht_gen = 0;
+    std::vector<uint8_t>().swap(impl_->g_raw);
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
@@ -725,14 +792,25 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 }
                 impl_->n_prefetch = 0;
                 if (!collect_ok) return false;
-                for (size_t t = 0; t < n_tokens; ++t) {
-                    for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
-                                      out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
-                        if (Impl::check_on())
-                            impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
-                                             impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
-                                             out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                if (ple_fast_enabled() && impl_->fmt->id == PleFormat::BF16 && !Impl::check_on()) {
+                    for (size_t t = 0; t < n_tokens; ++t) {
+                        const uint8_t* src_tok = impl_->prefetch_raw[matched[t]];
+                        float* dst_tok = out + t * (size_t) PLE_N_HEADS * PLE_HEAD_DIM;
+                        for (int h = 0; h < PLE_N_HEADS; ++h) {
+                            bf16_dequant_row_fast(src_tok + (size_t) h * impl_->rb,
+                                                  dst_tok + (size_t) h * PLE_HEAD_DIM);
+                        }
+                    }
+                } else {
+                    for (size_t t = 0; t < n_tokens; ++t) {
+                        for (int h = 0; h < PLE_N_HEADS; ++h) {
+                            impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                                          out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                            if (Impl::check_on())
+                                impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
+                                                 impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                                                 out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                        }
                     }
                 }
                 impl_->bytes_read += (uint64_t) n * impl_->rb;
@@ -741,6 +819,93 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         wait_prefetches();
         if (n >= 512) {
+            const bool fast = ple_fast_enabled();
+            if (fast) {
+                impl_->g_unique_rows.clear();
+                if (impl_->g_unique_rows.capacity() < n) impl_->g_unique_rows.reserve(n);
+                if (impl_->g_row_map.size() < n) impl_->g_row_map.resize(n);
+                size_t cap = 1024;
+                while (cap < n * 2) cap <<= 1;
+                const uint32_t mask = (uint32_t) (cap - 1);
+                if (impl_->g_ht_key.size() < cap) {
+                    impl_->g_ht_key.resize(cap);
+                    impl_->g_ht_val.resize(cap);
+                    impl_->g_ht_stamp.assign(cap, 0u);
+                    impl_->g_ht_gen = 0u;
+                }
+                if (++impl_->g_ht_gen == 0u) {
+                    std::fill(impl_->g_ht_stamp.begin(), impl_->g_ht_stamp.end(), 0u);
+                    impl_->g_ht_gen = 1u;
+                }
+                const uint32_t gen = impl_->g_ht_gen;
+                uint32_t* const ht_key = impl_->g_ht_key.data();
+                uint32_t* const ht_val = impl_->g_ht_val.data();
+                uint32_t* const ht_stamp = impl_->g_ht_stamp.data();
+                uint32_t* const row_map = impl_->g_row_map.data();
+                for (size_t i = 0; i < n; ++i) {
+                    const uint32_t r = rows[i];
+                    uint32_t h = (r * 0x9e3779b1u) & mask;
+                    for (;;) {
+                        if (ht_stamp[h] != gen) {
+                            const uint32_t idx = (uint32_t) impl_->g_unique_rows.size();
+                            ht_stamp[h] = gen;
+                            ht_key[h] = r;
+                            ht_val[h] = idx;
+                            impl_->g_unique_rows.push_back(r);
+                            row_map[i] = idx;
+                            break;
+                        }
+                        if (ht_key[h] == r) {
+                            row_map[i] = ht_val[h];
+                            break;
+                        }
+                        h = (h + 1u) & mask;
+                    }
+                }
+                const size_t n_uniq = impl_->g_unique_rows.size();
+                const size_t need_raw = n_uniq * (size_t) impl_->rb;
+                if (impl_->g_raw.size() < need_raw) impl_->g_raw.resize(need_raw);
+                if (!impl_->reader.read_batch(impl_->g_unique_rows.data(), n_uniq, impl_->g_raw.data(), err)) return false;
+                const uint8_t* const raw_ptr = impl_->g_raw.data();
+                const size_t rb = impl_->rb;
+                const bool is_bf16 = (impl_->fmt->id == PleFormat::BF16);
+                const size_t par_min = is_bf16 ? 16384u : 4096u;
+                if (!Impl::check_on() && n >= par_min) {
+                    const unsigned cap_thr = is_bf16 ? 4u : 8u;
+                    const unsigned n_thr = std::min(cap_thr, std::max(1u, std::thread::hardware_concurrency()));
+                    const size_t chunk = (n + n_thr - 1) / n_thr;
+                    auto run_slice = [&](size_t i0, size_t i1) {
+                        if (is_bf16) {
+                            for (size_t i = i0; i < i1; ++i)
+                                bf16_dequant_row_fast(raw_ptr + (size_t) row_map[i] * rb, out + i * PLE_HEAD_DIM);
+                        } else {
+                            for (size_t i = i0; i < i1; ++i)
+                                impl_->decode(raw_ptr + (size_t) row_map[i] * rb, out + i * PLE_HEAD_DIM);
+                        }
+                    };
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_thr > 1u ? n_thr - 1u : 0u);
+                    for (unsigned t = 1u; t < n_thr; ++t) {
+                        const size_t i0 = (size_t) t * chunk;
+                        if (i0 >= n) break;
+                        const size_t i1 = std::min(n, i0 + chunk);
+                        workers.emplace_back(run_slice, i0, i1);
+                    }
+                    run_slice(0, std::min(n, chunk));
+                    for (auto& w : workers) w.join();
+                } else if (!Impl::check_on() && is_bf16) {
+                    for (size_t i = 0; i < n; ++i)
+                        bf16_dequant_row_fast(raw_ptr + (size_t) row_map[i] * rb, out + i * PLE_HEAD_DIM);
+                } else {
+                    for (size_t i = 0; i < n; ++i) {
+                        const uint8_t* src = raw_ptr + (size_t) row_map[i] * rb;
+                        impl_->decode(src, out + i * PLE_HEAD_DIM);
+                        if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], src, out + i * PLE_HEAD_DIM);
+                    }
+                }
+                impl_->bytes_read += (uint64_t) n_uniq * impl_->rb;
+                return true;
+            }
             std::vector<uint32_t> unique_rows;
             unique_rows.reserve(n);
             std::vector<uint32_t> row_map(n);
@@ -803,6 +968,24 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 }
             }
             impl_->bytes_read += (uint64_t) unique_rows.size() * impl_->rb;
+            return true;
+        }
+        if (ple_fast_enabled()) {
+            const size_t need_raw = n * (size_t) impl_->rb;
+            if (impl_->g_raw.size() < need_raw) impl_->g_raw.resize(need_raw);
+            const auto ticket = impl_->reader.issue(rows, n, impl_->g_raw.data());
+            if (!impl_->reader.collect(ticket, err)) return false;
+            const uint8_t* const raw_ptr = impl_->g_raw.data();
+            const size_t rb = impl_->rb;
+            if (impl_->fmt->id == PleFormat::BF16 && !Impl::check_on()) {
+                for (size_t i = 0; i < n; ++i) bf16_dequant_row_fast(raw_ptr + i * rb, out + i * PLE_HEAD_DIM);
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    impl_->decode(raw_ptr + i * rb, out + i * PLE_HEAD_DIM);
+                    if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], raw_ptr + i * rb, out + i * PLE_HEAD_DIM);
+                }
+            }
+            impl_->bytes_read += (uint64_t) n * impl_->rb;
             return true;
         }
         std::vector<uint8_t> raw(n * impl_->rb);

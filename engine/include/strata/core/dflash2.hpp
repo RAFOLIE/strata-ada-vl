@@ -73,6 +73,11 @@ public:
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
     void share_head(const SharedHead& s) { shared_ = s; }
     bool head_shared() const { return dhead_shared_; }
+    /// True when bind() left head_w_ aliasing the target NativeHead::weights() directly (no gathered copy).
+    /// Callers must not repack NativeHead weights in-place (enable_bitplane_inplace) while this is true.
+    bool uses_target_head() const { return bound_ && dhead_ == nullptr; }
+    /// Pack metadata `cfg source ...` (e.g. "RadixArk/Qwen4-35B-A3B-Dflash2"), or empty if absent.
+    const std::string& source() const { return source_; }
     /// Tests: an embedding callback and a head given as raw rows of `head_type` (a native_mmvq type).
     using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, cudaStream_t)>;
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
@@ -222,6 +227,7 @@ private:
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
+    std::string source_;
 
     // target pieces
     EmbedFn embed_;
@@ -305,6 +311,8 @@ private:
     bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
+    bool spin_unsynced_ = false;    ///< draft_finish() returned via mapped-sentinel spin without cudaStreamSynchronize(cs_)
+    bool sync_spin(std::string& err);
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid
     int64_t* tag_ = nullptr;        ///< per ring slot: (epoch << 32 | position) of the row it holds, -1 none
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;

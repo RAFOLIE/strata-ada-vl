@@ -9137,6 +9137,12 @@ int main(int argc, char** argv) {
                                      o.draft_model.c_str(), df2.tap_layers().size(), (int) g.n_layers);
                         return 1;
                     }
+                    if (!o.draft_tap_block &&
+                        (df2.source().find("Qwen4") != std::string::npos || df2.source().find("RadixArk") != std::string::npos)) {
+                        std::fprintf(stderr, "strata generate: warning: DFlash2 pack %s (source %s) expects --draft-tap block-input; "
+                                             "layer-output taps degrade draft acceptance\n",
+                                     o.draft_model.c_str(), df2.source().c_str());
+                    }
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md, RESULTS-CONF.md 11-08; the numbers are in core/draft_cap.hpp): Strix Halo 8, Blackwell cc 12.0 with
                     // at least 48 GB 8, other Blackwell 6; a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
@@ -15302,9 +15308,14 @@ int main(int argc, char** argv) {
                 }
             }
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        const bool df2_uses_head = use_df2 && df2.uses_target_head();
+#else
+        constexpr bool df2_uses_head = false;
+#endif
         if (!multi_gpu && !o.prefill_head_alias && o.batch == 0 && o.pipeline_windows == 0 &&
             (!use_mtp || strata::core::NativeHead::mtp_has_draft_vocab(o.mtp, o.mtp_draft_vocab)) &&
-            !(use_df2 && strata::core::Dflash2Drafter::head_native()))
+            !df2_uses_head)
             native_head.enable_bitplane_inplace();
         // each stage's verifier gets its stage's slot sessions
         if (o.batch > 0) {
@@ -25555,13 +25566,15 @@ int main(int argc, char** argv) {
                             solo_dfr_cnt += dfr_n;
                         } else {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const float* tp_dfr = df2_win_taps(dfr_n, err);
+                            if (tp_dfr == nullptr || !df2.context(tp_dfr, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         }
                     } else {
                         if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        const float* tp_dfr = df2_win_taps(dfr_n, err);
+                        if (tp_dfr == nullptr || !df2.draft(tp_dfr, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
@@ -25601,7 +25614,7 @@ int main(int argc, char** argv) {
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
-                    if (o.suffix_draft > 0 && !first_window) {
+                    if (o.suffix_draft > 0 && !first_window && !dfr_lookup) {
                         const int k = sfx.propose(S_look - 1, sbuf.data());
                         sfx_match = sfx.last_match();
                         if (df2_trace != nullptr) {
@@ -25647,7 +25660,7 @@ int main(int argc, char** argv) {
                 }
                 if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
                     sfx.propose(S_look - 1, sbuf.data());
-                    T = dfr_T; from_sfx = true; sfx_match = dfr_match;
+                    T = dfr_T; from_sfx = true; sfx_pad = 0; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
                         const int t = graph_fits(T);
                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -25688,7 +25701,12 @@ int main(int argc, char** argv) {
                 T += chain_n;
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
-                if (p + T > o.max_context) break;
+                if (p + T > o.max_context) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (req_df2 && !flush_solo_df2(p)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+#endif
+                    break;
+                }
                 window[0] = x;
                 for (int i = 1; i < T_mtp; ++i)
                     window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
@@ -25939,6 +25957,9 @@ int main(int argc, char** argv) {
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (req_df2 && !flush_solo_df2(p)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+#endif
                     finish = "cancel";
                     break;
                 }
@@ -26016,13 +26037,14 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2) df2.note_rows(window.data(), a + 1, p);
                 // --draft auto: the drafter this request does not use keeps up with the commit (its context / its K/V), so a later request can use it
-                if (use_df2 && o.draft_auto && !merged && !draft_keep_off) {
+                if (use_df2 && o.draft_auto && !draft_keep_off) {
                     const Clock::time_point tk0 = Clock::now();
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
-                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        const float* tp_k = df2_win_taps(a + 1, err);
+                        if (tp_k == nullptr || !df2.context_async(tp_k, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
-                    } else if (use_mtp) {
+                    } else if (use_mtp && !merged) {
                         if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
@@ -26061,7 +26083,7 @@ int main(int argc, char** argv) {
                 // The request ends here, so no draft follows and the window's committed rows would never reach the drafter's ring or its log: every turn would
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
-                if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
+                if (df2_end_update && use_df2 && req_df2 && (eos || produced_n >= cap_now())) {
                     if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -26147,7 +26169,7 @@ int main(int argc, char** argv) {
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) {
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (df2_end_update && use_df2 && req_df2 && !merged && produced_n < cap_now() && (df2_deferred || !draft_on)) {
+                    if (df2_end_update && use_df2 && req_df2 && produced_n < cap_now() && (df2_deferred || !draft_on)) {
                         (void) flush_solo_df2(p);
                         if (const float* tp_end = df2_win_taps(a + 1, err); tp_end != nullptr)
                             (void) df2.context(tp_end, a + 1, p, err);
@@ -26160,6 +26182,9 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (req_df2 && std::strcmp(finish, "nonfinite") != 0 && !flush_solo_df2(p)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+#endif
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
@@ -27583,9 +27608,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
+#if defined(STRATA_HAVE_DFLASH2)
+        const bool df2_uses_head = use_df2 && df2.uses_target_head();
+#else
+        constexpr bool df2_uses_head = false;
+#endif
         if (!multi_gpu && !o.prefill_head_alias && o.batch == 0 && o.pipeline_windows == 0 &&
             (!use_mtp || strata::core::NativeHead::mtp_has_draft_vocab(o.mtp, o.mtp_draft_vocab)) &&
-            !(use_df2 && strata::core::Dflash2Drafter::head_native()))
+            !df2_uses_head)
             native_head.enable_bitplane_inplace();
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
@@ -28275,7 +28305,7 @@ int main(int argc, char** argv) {
 #endif
             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
-            if (o.suffix_draft > 0 && !first_window) {
+            if (o.suffix_draft > 0 && !first_window && !dfr_lookup) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the

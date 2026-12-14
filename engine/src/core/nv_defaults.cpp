@@ -156,7 +156,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_GDN_TC", "1"},
             {"STRATA_GDN_CONVL2", "2"},
             {"STRATA_MTP_Q4", "all"},
-            {"STRATA_MTP_Q4_EXPERTS", "q5"},
+            {"STRATA_MTP_Q4_EXPERTS", "1"},
+            {"STRATA_MTP_TRIM_Q8", "1"},
             {"STRATA_GRAPH_PRIO", "1"},
             {"STRATA_FUSE_WAIT", "2"},
             {"STRATA_SMALL_UNR", "3"},
@@ -181,7 +182,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_QFUSE", "1"});
         }
 #endif
-        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) {
+            t.push_back({"STRATA_ADAPT_FETCH", "2"});
+            t.push_back({"STRATA_PCIE_MIN1", "1"});
+        }
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 9 && mn == 0) {
         // Hopper datacenter (NVIDIA H100 / H200 / GH200, sm_90).  Active when STRATA_SM90_PERF=1 or STRATA_Q4_ARCH=1; STRATA_SM90_PERF=0 and STRATA_DEFAULTS=026 leave it out.

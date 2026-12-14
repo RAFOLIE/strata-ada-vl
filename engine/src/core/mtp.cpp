@@ -314,7 +314,7 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    if (dense4_) cudaFree(dense4_);
+    if (owns_weights_ && dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
@@ -475,6 +475,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         }
         dense_ = shared->dense_;
+        dense4_ = shared->dense4_;
+        q4_off_ = shared->q4_off_;
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
 #if defined(STRATA_HAVE_Q4S)
@@ -530,18 +532,70 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         std::vector<uint8_t> blob;
         if (!read_file(rt_dir + "/dense.bin", blob, dense_trim)) { err = "mtp: cannot read dense.bin"; return false; }
-        const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
-        if (alloc != cudaSuccess) {
-            size_t free_bytes = 0, total_bytes = 0;
-            const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
-            err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
-                  "), requested " + std::to_string(blob.size() >> 20) + " MiB, CUDA0 free " +
-                  (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
-            return false;
+        const bool trim_q8 = q4_ && [] {
+            const char* v = std::getenv("STRATA_MTP_TRIM_Q8");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        if (trim_q8) {
+            if (!make_q4_dense(blob, err)) return false;
+            auto is_prefill_q8 = [](const std::string& nm) {
+                return nm == "fc_embedding.weight" || nm == "fc_hidden.weight" ||
+                       nm == "self_attn.k_proj.weight" || nm == "self_attn.v_proj.weight";
+            };
+            auto in_q4 = [&](const std::string& nm) {
+                for (const auto& e : q4_off_)
+                    if (e.first == nm) return true;
+                return false;
+            };
+            std::vector<Tensor> kept;
+            kept.reserve(tensors_.size());
+            uint64_t compact_bytes = 0;
+            for (const auto& t : tensors_) {
+                if (t.kind == "q8_0" && !is_prefill_q8(t.name) && in_q4(t.name)) continue;
+                if (t.off + t.bytes > blob.size()) { err = "mtp: dense.bin is truncated for " + t.name; return false; }
+                compact_bytes = (compact_bytes + 255ull) & ~255ull;
+                Tensor kt = t;
+                kt.off = compact_bytes;
+                compact_bytes += kt.bytes;
+                kept.push_back(kt);
+            }
+            std::vector<uint8_t> compact((size_t) compact_bytes, 0);
+            size_t ki = 0;
+            for (const auto& t : tensors_) {
+                if (t.kind == "q8_0" && !is_prefill_q8(t.name) && in_q4(t.name)) continue;
+                std::memcpy(compact.data() + kept[ki].off, blob.data() + t.off, (size_t) t.bytes);
+                ++ki;
+            }
+            const uint64_t saved_b = blob.size() > compact.size() ? (blob.size() - compact.size()) : 0ull;
+            tensors_ = std::move(kept);
+            const cudaError_t alloc = cudaMalloc((void**) &dense_, compact.size());
+            if (alloc != cudaSuccess) {
+                size_t free_bytes = 0, total_bytes = 0;
+                const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+                err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
+                      "), requested " + std::to_string(compact.size() >> 20) + " MiB, CUDA0 free " +
+                      (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
+                return false;
+            }
+            cudaMemcpy(dense_, compact.data(), compact.size(), cudaMemcpyHostToDevice);
+            vram_ += compact.size();
+            std::fprintf(stderr, "strata mtp: STRATA_MTP_TRIM_Q8=1: dropped shadowed Q8_0 projections from dense_ (%.1f MiB vs %.1f MiB, saved %.1f MiB VRAM)\n",
+                         (double) compact.size() / 1048576.0, (double) blob.size() / 1048576.0,
+                         (double) saved_b / 1048576.0);
+        } else {
+            const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
+            if (alloc != cudaSuccess) {
+                size_t free_bytes = 0, total_bytes = 0;
+                const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+                err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
+                      "), requested " + std::to_string(blob.size() >> 20) + " MiB, CUDA0 free " +
+                      (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
+                return false;
+            }
+            cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+            vram_ += blob.size();
+            if (q4_ && !make_q4_dense(blob, err)) return false;
         }
-        cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        vram_ += blob.size();
-        if (q4_ && !make_q4_dense(blob, err)) return false;
     }
 #if defined(STRATA_HAVE_Q4S)
     // ---- the routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF or q4s .strata)
@@ -840,7 +894,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
-    for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
+    for (const char* n : required) {
+        int wt_chk = 0;
+        if (!wq(n, wt_chk)) { err = std::string("mtp: ") + n + " is missing (q8_0/q4_0)"; return false; }
+    }
     // STRATA_MTP_Q8_SM60=1: the projections on the Pascal GEMV (--batch's shared drafters read the same pointers), as
     // packed copies like the main model's: the prompt path's draft_kv reads four of them in the GGUF layout (MMQ);
     // --mtp-q4 reads its Q4_0 copies instead

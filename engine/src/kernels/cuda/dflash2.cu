@@ -1904,15 +1904,16 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
                 if (sc[j] > bv) { bv = sc[j]; bj = j; }
             float z = 0.0f;
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
-            out_prob[i] = 1.0f / z;
-            out_tok[i] = tok[i * kDf2TopK + bj];
-            prev = out_tok[i];
+            const int32_t picked = tok[i * kDf2TopK + bj];
+            reinterpret_cast<volatile float*>(out_prob)[i] = 1.0f / z;
+            reinterpret_cast<volatile int32_t*>(out_tok)[i] = picked;
+            prev = picked;
         }
         __syncthreads();
     }
     if (tid == 0) {
         __threadfence_system();
-        out_tok[31] = 1;
+        reinterpret_cast<volatile int32_t*>(out_tok)[31] = 1;
     }
 }
 
@@ -1979,12 +1980,12 @@ __global__ void select_walk_kernel(const float* pair_sc_, const int32_t* tok_, i
                 if (sc[j] > bv) { bv = sc[j]; bj = j; }
             float z = 0.0f;
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
-            out_prob[i] = 1.0f / z;
-            out_tok[i] = tok[i * kDf2TopK + bj];
+            reinterpret_cast<volatile float*>(out_prob)[i] = 1.0f / z;
+            reinterpret_cast<volatile int32_t*>(out_tok)[i] = tok[i * kDf2TopK + bj];
             b = 1 + i * kDf2TopK + bj;
         }
         __threadfence_system();
-        out_tok[31] = 1;
+        reinterpret_cast<volatile int32_t*>(out_tok)[31] = 1;
     }
     __syncwarp();
     pdl_trigger();

@@ -1,10 +1,41 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v7 / `0.1.78-rtx4090-ada-v7`, Engine dev `v9` `2dfd875`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** (`8+1` stock experts) at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with native support for **official 2026-12-07 MTP** and **DFlash2**.
+> **Pure C++/CUDA Engine Repository** (v8 / `0.1.78-rtx4090-ada-v8`, Engine dev `v10` `a13774f26`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** (`8+1` stock experts) at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with native support for **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
 
 ---
 
-## What's New in v7 (`v0.1.78-rtx4090-ada-v7` · Engine `v9` `2dfd875` · Multi-Agent & Tiered `sm_89` 0-ULP Edition)
+## What's New in v8 (`v0.1.78-rtx4090-ada-v8` · Engine `v10` `a13774f26` · BF16 Engram, Coding Profile & Distilled DFlash2 Edition)
+
+`v8` (`a13774f26`, 8 pure `engine/` files changed over `v7 2dfd875`, `+545 / -97` lines) adds **lossless 40.96 GB BF16 Engram/PLE AVX2 + Clock RowCache**, **baked `sm_89` MTP VRAM/PCIe defaults (`+55.5` boot expert slots, `+100` slots @ `1.01M`)**, a **real routing-calibrated coding `expert-profile-40x256-coding.bin`** replacing the upstream uniform dummy placeholder, and **6 zero-defect DFlash2 engine fixes paired with an RTX 4090 on-policy distilled DFlash2 pack** — passing **`7/7` `248,320` FP32 logits `0-ULP / KL=0`**, **`0 errors` in full-engine elastic lifecycle `compute-sanitizer --tool memcheck` (`561.7 s`)**, **`cuobjdump --strict` (`59` `sm_89` cubins, `0` PTX/LOCAL/STACK)**, and **`90/90` DFlash2 requests with `ring missing == 0`**.
+
+### Verified v8 (`v10 a13774f26`) vs v7 (`v9 2dfd875`) Bidirectional ABBA & 1M Ladder Gains
+
+| AI-Coding 1M Workload Metric (Official MTP + BF16 PLE + Coding Profile, Zero Manual Env Vars) | v7 / Engine v9 (`2dfd875`) | **v8 / Engine v10 (`a13774f26`)** | Improvement |
+|---|---:|---:|---:|
+| **Boot / `1.01M` Resident Q8 Expert Slots** | `5,805.5` / `5,236` | **`5,861` / `5,336`** | **`+55.5` / `+100` slots** |
+| **DirectServe · `15k_greedy` Decode / `cpu_ms`** | `163.15 t/s` / `4.59 ms` | **`183.10 t/s` / `2.27 ms`** | **`+12.23%` / `-50.65%`** |
+| **DirectServe · `15k_think` / `15k_zh_think` Decode** | `183.05` / `194.60 t/s` | **`211.95` / `222.70 t/s`** | **`+15.79%` / `+14.44%`** |
+| **DirectServe · `70k_nt` / `244k_nt` Decode** | `174.90` / `171.20 t/s` | **`190.75` / `180.90 t/s`** | **`+9.06%` / `+5.67%` (prefill `-0.8%`)** |
+| **HTTP `multi_agent_70k` · `agent_decode` / `r2_e2e` / `overall_e2e`** | `169.44` / `83.87` / `32.16 t/s` | **`177.70` / `100.16` / `34.68 t/s`** | **`+4.88%` / `+19.44%` / `+7.82%`** |
+| **HTTP `subagent_hetero_mix` · `agent_decode` / `r2_e2e` / `coder_r2_e2e`** | `193.69` / `103.98` / `74.10 t/s` | **`200.13` / `112.22` / `103.61 t/s`** | **`+3.32%` / `+7.92%` / `+39.82%`** |
+| **Single-Process `15K -> 1.01M -> <15K` Ladder & Refill** | `5,236` slots / `97.2 ms` | **`123.4 t/s @ 1.01M` (`5,336` slots), `99.2 ms` Turn-1 refill** | **`0` restarts, `<100 ms` PASS** |
+| **Optional Distilled DFlash2 (`native`, `5,968` slots = `+147` vs v7)** | Stock DF2: `169.8` `ma70k_r2` / `132.1` unseen | **`183.8` (`+8.27%`) / `151.4` (`+14.6%`, `283.5–286.1` 16K code)** | **`0-ULP` parity, `90/90` `ring missing=0`** |
+| **Full-Vocab Logits (`7` Tiers × `248,320` FP32) & Safety** | Baseline | **`7/7` `0-ULP / KL=0`; `memcheck 0 errors` (`561.7 s`)** | **100% 0-ULP Lossless Q8** |
+| **Binary Size (`sm_89-real`)** | 47.27 MiB (`49,566,208 B`) | **47.29 MiB (`49,589,248 B`)** | **~5x smaller than stock** |
+
+### Key Changes Included in v8 (Engine `v10`, 8 Engine Files + Calibrated Coding Profile)
+1. **Lossless `40.96 GB` BF16 Engram/PLE Engine Path (`ngram.cpp`, `ple_reader.cpp`):**
+   - Adds bit-exact AVX2 `bf16_dequant_row` (`3.33–3.48x`), zero-churn reusable `gather_batch` scratch (`67K` prefill CPU `-47.8%`), inline `Job::Use`, and a 1-bit Clock `RowCache` (`-6.4%` SSD misses at `1M`). Under `--ple-io direct --ple-row-cache 1048576`, `67K` prefill runs `-1.49%` faster (`7,849 tok/s`) with `0 MiB` extra VRAM and `60/64` factual parity (`0` regressions).
+2. **Baked `sm_89` MTP/PCIe Defaults & Calibrated Coding Profile (`mtp.cpp`, `nv_defaults.cpp`, `data/expert-profile-40x256-coding.bin`):**
+   - Promotes `STRATA_MTP_Q4_EXPERTS=1` (`+30` slots), opt-in 0-ULP `STRATA_MTP_TRIM_Q8=1` (`+10` slots, with shared-drafter ownership fix), and `STRATA_PCIE_MIN1=1` as `sm_89` defaults.
+   - Replaces the upstream 100% uniform dummy `expert-profile-40x256.bin` placeholder with `data/expert-profile-40x256-coding.bin` (lifting held-out cold-start expert hit rate from `56.82% -> 94.70%`, `+41.05% @ 1M`).
+3. **Zero-Defect DFlash2 Hardening (`dflash2.hpp`, `dflash2.cpp`, `dflash2.cu`, `generate.cpp`):**
+   - Fixes 6 DFlash2 correctness & concurrency defects: `vhead_bitplane` guard, default `STRATA_DF2_SPIN_WAIT=1` volatile/stream-ordering race, forked `tag_` race, lazy `exec_full_` mid-decode OOM graceful fallback, deferred/merged window holes, and `--draft-tap block-input` mismatch warning (`90/90` requests verified `ring missing == 0`).
+   - Standalone Release asset `qwen4-35b-a3b-dflash2-v10-distill.q4_0-selq4.pack` (`222.6 MB`) provides an optional on-policy distilled DFlash2 drafter (`QAT-Q4 + 50/50 WiSE-FT` against lossless `UD-Q8_K_XL + BF16 PLE`) for high-speed `5,968`-slot coding workflows (`STRATA_DF2_HEAD=native --draft dflash2 --draft-tap block-input --draft-fallback none --spec 6 --draft-conf 0.35`).
+
+---
+
+## Earlier Highlights (v7: `v0.1.78-rtx4090-ada-v7` · Engine `v9` `2dfd875` · Multi-Agent & Tiered `sm_89` 0-ULP Edition)
 
 `v7` (`2dfd875`) builds on `v6`'s Hybrid Elastic 1M foundation to deliver **universal AI coding multi-agent acceleration (both shared-prefix and heterogeneous-prefix subagents)** plus **per-tier `sm_89` 0-ULP CUDA optimizations across `16K..1M`** — with **0 expert-slot loss (`5,762–5,783` boot slots)**, **`7/7` `248,320` FP32 logits `0-ULP / KL=0`**, **`6/6` (`1,536/1,536` tok) official Thinking/Non-Thinking/Greedy sampling exact match**, **`16/16` `174K` unaligned parity**, and **`0 errors` in full-engine elastic lifecycle `compute-sanitizer --tool memcheck` (`547.3s`)**.
 
