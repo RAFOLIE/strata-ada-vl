@@ -17,7 +17,9 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <deque>
@@ -54,6 +56,70 @@
 #endif
 
 namespace strata::core {
+
+/// Per-layer KV layout identity verified before sharing or reconstructing a delta prefix.
+struct SpillKvLayerDesc {
+    int format = 0;
+    int64_t heads = 0, head_dim = 0, page_size = 0, idx_dim = 0;
+    bool operator==(const SpillKvLayerDesc&) const = default;
+};
+
+/// Verified aligned shared prefix `[0, base_tokens)` for internal spill-only SPBAS1/SPDLT1 files.
+struct SpillPrefixSpec {
+    uint64_t base_id = 0;
+    int64_t base_tokens = 0;
+    std::array<int64_t, 18> geometry{};
+    int64_t layer_lo = 0, layer_hi = 0;
+    bool cvec = false;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0;
+#endif
+    std::vector<int32_t> prefix_ids;
+    std::vector<ConversationImageKey> prefix_imgs;
+    std::vector<SpillKvLayerDesc> layers;
+    std::vector<std::array<uint64_t, 5>> keep_bytes;
+    std::vector<uint64_t> prefix_hash64;
+};
+
+/// Compute per-layer, per-part byte boundaries `[0, keep_bytes[j][p])` for aligned prefix `base_tokens`.
+bool spill_compute_prefix_keep(const SavedConversation& image, int64_t base_tokens,
+                               std::vector<std::array<uint64_t, 5>>& keep_bytes, uint64_t& total_keep_bytes);
+
+/// Deterministic 64-bit hash over layer layout metadata, `keep` byte counts, and raw KV prefix bytes `[0, keep[p])`.
+uint64_t spill_hash_kv_prefix(const ConversationKv& layer, const std::array<uint64_t, 5>& keep);
+
+/// Build a verified `SpillPrefixSpec` for `image` at aligned prefix `base_tokens`.
+bool spill_build_prefix_spec(const SavedConversation& image, uint64_t base_id, int64_t base_tokens,
+                             SpillPrefixSpec& out);
+
+/// Write immutable ref-counted prefix base file (`SPBAS1\x01`, internal spill-only).
+bool spill_base_file_write(const std::string& path, const SavedConversation& image, const SpillPrefixSpec& spec,
+                           const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                           const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
+
+/// Inspect metadata header of an existing `SPBAS1\x01` prefix base file without loading KV bytes.
+bool spill_base_file_inspect(const std::string& path, const SessionFileIdentity& id, SpillPrefixSpec& spec_out,
+                             uint64_t& file_bytes, std::string& error);
+
+/// Write compact shared-prefix delta file (`SPDLT1\x01`, internal spill-only; zero changes to user `STRSESS\x01`).
+bool spill_delta_file_write(const std::string& path, const SavedConversation& image, const SpillPrefixSpec& spec,
+                            const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                            const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
+
+/// Read compact `SPDLT1\x01` delta file: uses zero-copy CoW clone from `cow_donor` if non-null and verified against
+/// `prefix_hash64[]` (admitting only `delta` peak RAM), otherwise seamlessly falls back to `base_path` + `delta_path`.
+bool spill_delta_file_read(const std::string& delta_path, const std::string& base_path, const SessionFileIdentity& id,
+                           SavedConversation& image, size_t& bytes, std::string& error,
+                           const SessionReadLimits& limits = {}, SessionStatus* status = nullptr,
+                           const SavedConversation* cow_donor = nullptr, bool* used_cow_donor = nullptr);
+
+/// Minimum aligned shared-prefix tokens required before splitting a spill into `.base` + `.delta`.
+inline int64_t spill_delta_min_prefix_tokens_env() {
+    const char* v = std::getenv("STRATA_SPILL_DELTA_MIN_TOKENS");
+    if (v == nullptr || v[0] == '\0') return 4096;
+    const long long n = std::atoll(v);
+    return n >= 4 ? (int64_t) n : 4096;
+}
 
 /// The SSD tier's size: min(32 GiB, 25% of `free_bytes`), and never more than what keeps `floor_bytes` free.
 inline uint64_t spill_default_budget(uint64_t free_bytes, uint64_t floor_bytes) {
@@ -240,6 +306,14 @@ public:
     std::filesystem::path file_for(uint64_t serial) const {
         return dir_ / ("conv-" + std::to_string(serial) + ".session");
     }
+    /// compact shared-prefix delta spill file (`SPDLT1\x01`, internal spill-only)
+    std::filesystem::path delta_file_for(uint64_t serial) const {
+        return dir_ / ("conv-" + std::to_string(serial) + ".delta");
+    }
+    /// immutable ref-counted shared-prefix base file (`SPBAS1\x01`, unlinked only when refcount == 0)
+    std::filesystem::path base_file_for(uint64_t base_id) const {
+        return dir_ / ("prefix-" + std::to_string(base_id) + ".base");
+    }
 
     /// Removes the folders under `root` that are named like a namespace, are real folders (not links) and whose lock can be
     /// taken - no process holds them.  Returns how many went.  Everything else under `root` is left alone.
@@ -286,8 +360,27 @@ public:
         uint64_t loop_key = 0;
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+        bool is_delta = false;                           // true: SPDLT1 delta referencing `base_id`
+        uint64_t base_id = 0;
+        int64_t base_tokens = 0;
+        uint32_t in_flight = 0;                          // >0 while take_serial reads outside mu_; guards entry from eviction/unlink
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
+    };
+    struct DeltaInfo {
+        bool is_delta = false;
+        uint64_t base_id = 0;
+        uint64_t base_bytes = 0;
+        uint64_t delta_bytes = 0;
+        SpillPrefixSpec spec;
+    };
+    struct PrefixHint {
+        std::vector<int32_t> ids;
+        std::vector<ConversationImageKey> imgs;
+        bool cvec = false;
+#ifdef STRATA_WITH_LOOP
+        uint64_t loop_key = 0;
+#endif
     };
 
     /// `persist`: the tier lives in the stable folder of persist->model and keeps its entries across restarts: those of the files
@@ -298,9 +391,14 @@ public:
               const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
+        bases_.clear();
+        prefix_hints_.clear();
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
+        next_base_id_ = 1;
+        cow_delta_ = spill_cow_delta_env_enabled();
+        min_delta_prefix_tokens_ = spill_delta_min_prefix_tokens_env();
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
@@ -310,6 +408,7 @@ public:
             } catch (const std::bad_alloc&) {
                 // A partial directory scan cannot safely assign new serials. Leave the files intact.
                 entries_.clear();
+                bases_.clear();
                 budget_.used = 0;
                 ns_.close();
                 error = "SSD index OOM";
@@ -320,7 +419,31 @@ public:
     }
     bool persistent() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     bool enabled() const { std::lock_guard<std::mutex> lk(mu_); return enabled_locked(); }
+    bool cow_delta_enabled() const { std::lock_guard<std::mutex> lk(mu_); return cow_delta_; }
+    void set_cow_delta(bool on) { std::lock_guard<std::mutex> lk(mu_); cow_delta_ = on; }
+    int64_t min_delta_prefix_tokens() const { std::lock_guard<std::mutex> lk(mu_); return min_delta_prefix_tokens_; }
+    void set_min_delta_prefix_tokens(int64_t n) {
+        std::lock_guard<std::mutex> lk(mu_);
+        min_delta_prefix_tokens_ = n >= 4 ? n : 4;
+    }
+    void update_prefix_hints(std::vector<PrefixHint> hints) {
+        std::lock_guard<std::mutex> lk(mu_);
+        prefix_hints_ = std::move(hints);
+    }
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
+    size_t base_count() const { std::lock_guard<std::mutex> lk(mu_); return bases_.size(); }
+    uint32_t base_refcount(uint64_t base_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t bi = base_index_locked(base_id);
+        return bi == SIZE_MAX ? 0 : bases_[bi].refcount;
+    }
+    /// Longest live conversation currently listed on the SSD tier (O(N) under mu_; 0 when empty).
+    int64_t longest_tokens() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        int64_t n = 0;
+        for (const auto& e : entries_) n = std::max<int64_t>(n, (int64_t) e.live.ids.size());
+        return n;
+    }
     uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
@@ -329,6 +452,21 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         const size_t i = index_locked(serial);
         return i == SIZE_MAX ? std::nullopt : std::optional<Entry>(entries_[i]);
+    }
+    /// If `serial` is a SPDLT1 delta entry, returns its verified prefix spec & sizes for RAM-donor lookup.
+    std::optional<DeltaInfo> delta_info(uint64_t serial) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t i = index_locked(serial);
+        if (i == SIZE_MAX || !entries_[i].is_delta) return std::nullopt;
+        const size_t bi = base_index_locked(entries_[i].base_id);
+        if (bi == SIZE_MAX) return std::nullopt;
+        DeltaInfo info;
+        info.is_delta = true;
+        info.base_id = entries_[i].base_id;
+        info.base_bytes = bases_[bi].bytes;
+        info.delta_bytes = entries_[i].bytes;
+        info.spec = bases_[bi].spec;
+        return info;
     }
     // Preflight a read without copying the entire (possibly corrupt) checkpoint index.
     struct Extent { size_t tokens; uint64_t bytes; };
@@ -340,10 +478,16 @@ public:
     }
     std::filesystem::path dir() const { std::lock_guard<std::mutex> lk(mu_); return ns_.dir(); }
 
-    /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
-    /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
-    /// lock, under a budget reserved for it.
+    /// Writes `image` as an entry (its serial in `*serial_out`). When STRATA_SPILL_COW_DELTA=1 and `image`
+    /// shares an aligned prefix >= `min_delta_prefix_tokens` with an existing SSD base, RAM hint, or SSD entry,
+    /// writes an immutable ref-counted `prefix-<base_id>.base` (if needed) + compact `conv-<serial>.delta`.
+    /// False (with `error`) when the tier is off, the image is larger than the whole tier, or the write failed;
+    /// nothing of this call is then left on the disk. The file is written outside the lock, under a reserved budget.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+        if (try_put_delta(image, id, error, serial_out)) return true;
+        // If delta mode was eligible and failed for a hard I/O or cap error (error non-empty), propagate failure;
+        // if no shared prefix matched (error empty), fall through to legacy full STRSESS session write.
+        if (!error.empty()) return false;
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
@@ -351,13 +495,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
-            while (!budget_.reserve(need)) {
-                if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
-                for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
-            }
+            if (!reserve_locked(need, image, error)) return false;
             serial = next_serial_++;
             f = ns_.file_for(serial);
         }
@@ -390,9 +528,9 @@ public:
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
+            if (entries_[i].in_flight == 0 && superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
+        trim_over_budget_locked(serial);
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -425,18 +563,38 @@ public:
         return m;
     }
 
-    /// Reads outside the lock. Only a successful persistent read leaves the entry in place.
-    /// On failure `out` is unchanged.
+    /// Reads outside the lock while holding an in-flight pin on the entry (and its base, if delta).
+    /// Bug 3 fix: transient `SessionError::memory` leaves the entry and its SSD file completely untouched so a later retry
+    /// can succeed. Non-memory failures drop and unlink the corrupt/incompatible entry as before.
+    /// When `cow_donor` is supplied for a `SPDLT1` delta entry and verified against `prefix_hash64[]`, performs zero-copy CoW
+    /// prefix reconstruction reading only the delta file; otherwise seamlessly falls back to reading `.base` + `.delta`.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, SessionReadLimits limits, SavedConversation& out,
-                     std::string& error) {
-        std::filesystem::path f;
-        bool keep;
+                     std::string& error, SessionStatus* status_out, const SavedConversation* cow_donor = nullptr,
+                     bool* used_cow_donor = nullptr) {
+        if (used_cow_donor) *used_cow_donor = false;
+        std::filesystem::path f, base_f;
+        bool keep = false, is_delta = false;
+        uint64_t base_id = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
-            if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+            if (i == SIZE_MAX) {
+                error = "no such SSD entry";
+                if (status_out) *status_out = SessionStatus{SessionError::invalid, false, false};
+                return false;
+            }
             f = entries_[i].file;
             keep = ns_.persistent();
+            is_delta = entries_[i].is_delta;
+            base_id = entries_[i].base_id;
+            ++entries_[i].in_flight;
+            if (is_delta) {
+                const size_t bi = base_index_locked(base_id);
+                if (bi != SIZE_MAX) {
+                    base_f = bases_[bi].file;
+                    ++bases_[bi].in_flight;
+                }
+            }
             if (keep) {   // the index may narrow the runtime limits but can never enlarge them
                 limits.max_file_bytes = std::min(limits.max_file_bytes, entries_[i].bytes);
                 limits.max_tokens = std::min<uint64_t>(limits.max_tokens, entries_[i].live.ids.size());
@@ -444,39 +602,76 @@ public:
                 entries_[i].used = ++tick_;
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-            } else {
-                budget_.drop(entries_[i].bytes);
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
         SavedConversation image;
         size_t read = 0;
-        bool ok = session_file_read(f.string(), id, image, read, error, limits);
-        if (!keep) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-        } else {
-            // The session checksum covers the payload, not its separate prefix index.
-            // The writer can evict an entry while we read, so look it up again by serial.
+        SessionStatus st{};
+        bool ok = false;
+        try {
+            if (is_delta) {
+                ok = spill_delta_file_read(f.string(), base_f.string(), id, image, read, error, limits, &st,
+                                           cow_donor, used_cow_donor);
+            } else {
+                ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+            }
+        } catch (const std::bad_alloc&) {
+            st.error = SessionError::memory;
+            error = "session file: out of memory while reading " + f.string();
+            ok = false;
+        }
+        {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
-            if (ok && (i == SIZE_MAX || !matches(entries_[i], image, read))) {
-                error = "SSD index and session image disagree or entry was evicted";
-                ok = false;
+            if (i != SIZE_MAX && entries_[i].in_flight > 0) --entries_[i].in_flight;
+            if (is_delta) {
+                const size_t bi = base_index_locked(base_id);
+                if (bi != SIZE_MAX && bases_[bi].in_flight > 0) --bases_[bi].in_flight;
             }
-            if (!ok && i != SIZE_MAX) drop_locked(i);
+            if (!ok && st.error == SessionError::memory) {
+                // Transient RAM refusal / OOM: keep the SSD entry and file completely intact for retry!
+                if (is_delta) maybe_gc_base_locked(base_id);
+                if (status_out) *status_out = st;
+                return false;
+            }
+            if (keep) {
+                if (ok && (i == SIZE_MAX || !matches(entries_[i], image, read))) {
+                    error = "SSD index and session image disagree or entry was evicted";
+                    st.error = SessionError::invalid;
+                    ok = false;
+                }
+                if (!ok && i != SIZE_MAX) drop_locked(i);
+            } else {
+                if (i != SIZE_MAX) {
+                    drop_locked(i);
+                } else {
+                    std::error_code ec;
+                    std::filesystem::remove(f, ec);
+                }
+            }
+            if (is_delta) maybe_gc_base_locked(base_id);
         }
         if (ok) out = std::move(image);
+        if (status_out) *status_out = st;
         return ok;
     }
-    bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
+    bool take_serial(uint64_t serial, const SessionFileIdentity& id, SessionReadLimits limits, SavedConversation& out,
+                     std::string& error) {
+        return take_serial(serial, id, std::move(limits), out, error, nullptr, nullptr, nullptr);
+    }
+    bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error,
+              SessionStatus* status_out = nullptr) {
         uint64_t serial = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (i >= entries_.size()) { error = "no such SSD entry"; return false; }
+            if (i >= entries_.size()) {
+                error = "no such SSD entry";
+                if (status_out) *status_out = SessionStatus{SessionError::invalid, false, false};
+                return false;
+            }
             serial = entries_[i].serial;
         }
-        return take_serial(serial, id, limits, out, error);
+        return take_serial(serial, id, limits, out, error, status_out);
     }
 
     void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); drop_locked(i); }
@@ -507,7 +702,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (entries_[i].in_flight == 0 && superseded_by(entries_[i], image_live)) {
+                out.push_back(entries_[i].live.ids.size());
+                drop_locked(i);
+            }
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
@@ -515,21 +713,313 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         const size_t n = entries_.size();
         while (!entries_.empty()) drop_locked(entries_.size() - 1);
+        for (size_t i = bases_.size(); i-- > 0;)
+            if (bases_[i].refcount == 0 && bases_[i].in_flight == 0) erase_base_locked(i);
+        prefix_hints_.clear();
         return n;
     }
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
+        if (!ns_.persistent()) {
+            while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
+            for (size_t i = bases_.size(); i-- > 0;) erase_base_locked(i);
+        }
         entries_.clear();
+        bases_.clear();
+        prefix_hints_.clear();
         ns_.close();
     }
 
 private:
+    struct BaseEntry {
+        SpillPrefixSpec spec;
+        std::filesystem::path file;
+        uint64_t bytes = 0;
+        uint32_t refcount = 0;
+        uint32_t in_flight = 0;
+    };
     bool enabled_locked() const { return ns_.is_open() && budget_.cap > 0; }
     size_t index_locked(uint64_t serial) const {
         for (size_t i = 0; i < entries_.size(); ++i)
             if (entries_[i].serial == serial) return i;
         return SIZE_MAX;
+    }
+    size_t base_index_locked(uint64_t base_id) const {
+        for (size_t i = 0; i < bases_.size(); ++i)
+            if (bases_[i].spec.base_id == base_id) return i;
+        return SIZE_MAX;
+    }
+    void erase_base_locked(size_t bi) {
+        std::error_code ec;
+        std::filesystem::remove(bases_[bi].file, ec);
+        budget_.drop(bases_[bi].bytes);
+        bases_.erase(bases_.begin() + (std::ptrdiff_t) bi);
+    }
+    void maybe_gc_base_locked(uint64_t base_id) {
+        const size_t bi = base_index_locked(base_id);
+        if (bi != SIZE_MAX && bases_[bi].refcount == 0 && bases_[bi].in_flight == 0) erase_base_locked(bi);
+    }
+    static bool prefix_imgs_match(const std::vector<ConversationImageKey>& a, const std::vector<ConversationImageKey>& b,
+                                  int64_t prefix_len) {
+        size_t ia = 0, ib = 0;
+        while (ia < a.size() && a[ia].start < prefix_len) {
+            if (ib >= b.size() || b[ib].start >= prefix_len || !(a[ia] == b[ib])) return false;
+            ++ia; ++ib;
+        }
+        return ib >= b.size() || b[ib].start >= prefix_len;
+    }
+    static int64_t common_prefix_len(const std::vector<int32_t>& a, const std::vector<ConversationImageKey>& ia,
+                                     const std::vector<int32_t>& b, const std::vector<ConversationImageKey>& ib) {
+        const size_t n = std::min(a.size(), b.size());
+        size_t same = 0;
+        while (same < n && a[same] == b[same]) ++same;
+        // Clamp before the first differing image start within [0, same).
+        size_t ja = 0, jb = 0;
+        while (ja < ia.size() && ia[ja].start < (int64_t) same && jb < ib.size() && ib[jb].start < (int64_t) same) {
+            if (ia[ja] == ib[jb]) { ++ja; ++jb; continue; }
+            const int64_t cut = std::min(ia[ja].start, ib[jb].start);
+            if (cut < (int64_t) same) same = (size_t) std::max<int64_t>(0, cut);
+            return (int64_t) same;
+        }
+        if (ja < ia.size() && ia[ja].start < (int64_t) same) same = (size_t) std::max<int64_t>(0, ia[ja].start);
+        if (jb < ib.size() && ib[jb].start < (int64_t) same) same = (size_t) std::max<int64_t>(0, ib[jb].start);
+        return (int64_t) same;
+    }
+    static bool image_matches_base_meta(const SavedConversation& image, const SpillPrefixSpec& spec) {
+        if (!image.stage_images.empty() || image.cvec != spec.cvec ||
+            image.geometry != spec.geometry || image.layer_lo != spec.layer_lo || image.layer_hi != spec.layer_hi ||
+            image.kv.size() != spec.layers.size() || (int64_t) image.live.ids.size() < spec.base_tokens)
+            return false;
+#ifdef STRATA_WITH_LOOP
+        if (image.loop_key != spec.loop_key) return false;
+#endif
+        if (!std::equal(spec.prefix_ids.begin(), spec.prefix_ids.end(), image.live.ids.begin())) return false;
+        if (!prefix_imgs_match(spec.prefix_imgs, image.live.imgs, spec.base_tokens)) return false;
+        for (size_t j = 0; j < image.kv.size(); ++j) {
+            const auto& k = image.kv[j];
+            const auto& d = spec.layers[j];
+            if (k.format != d.format || k.heads != d.heads || k.head_dim != d.head_dim ||
+                k.page_size != d.page_size || k.idx_dim != d.idx_dim || k.cells < spec.base_tokens)
+                return false;
+        }
+        return true;
+    }
+    bool reserve_locked(uint64_t need, const SavedConversation& image, std::string& error) {
+        while (!budget_.reserve(need)) {
+            if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
+            size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
+            for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
+                if (entries_[i].in_flight == 0 && superseded_by(entries_[i], image)) victim = i;
+            if (victim == SIZE_MAX) victim = lru_locked();
+            if (victim == SIZE_MAX) { error = "no evictable room in the SSD tier (entries in flight)"; return false; }
+            drop_locked(victim);
+        }
+        return true;
+    }
+    void trim_over_budget_locked(uint64_t protect_serial) {
+        while (budget_.over() && entries_.size() > 1) {
+            const size_t v = lru_locked(protect_serial);
+            if (v == SIZE_MAX) break;
+            drop_locked(v);
+        }
+    }
+    /// Layer 2 delta spill attempt: returns true on success; returns false with `error` empty to fall back to
+    /// standard STRSESS write, or false with `error` non-empty on a real cap/I/O error.
+    bool try_put_delta(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+                       uint64_t* serial_out) {
+        error.clear();
+        if (!image.stage_images.empty() || image.kv.empty() || image.live.ids.empty()) return false;
+        int64_t align = 0;
+        for (const auto& k : image.kv) {
+            if (k.page_size <= 0 || k.cells <= 0) return false;
+            align = std::max(align, k.page_size);
+        }
+        for (const auto& k : image.kv)
+            if (align % k.page_size != 0) return false;
+
+        // 1) Try reusing an existing ref-counted prefix-<base_id>.base on SSD.
+        std::vector<uint64_t> cand_base_ids;
+        int64_t min_prefix = 4096;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!enabled_locked() || !cow_delta_) return false;
+            min_prefix = min_delta_prefix_tokens_;
+            std::vector<std::pair<int64_t, uint64_t>> ranked;
+            for (const auto& b : bases_) {
+                if (b.spec.base_tokens >= min_prefix && image_matches_base_meta(image, b.spec))
+                    ranked.push_back({b.spec.base_tokens, b.spec.base_id});
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (const auto& r : ranked) cand_base_ids.push_back(r.second);
+        }
+        for (const uint64_t bid : cand_base_ids) {
+            SpillPrefixSpec base_spec;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                const size_t bi = base_index_locked(bid);
+                if (bi == SIZE_MAX) continue;
+                ++bases_[bi].in_flight;
+                base_spec = bases_[bi].spec;
+            }
+            std::vector<std::array<uint64_t, 5>> img_keep;
+            uint64_t total_keep = 0;
+            bool hash_ok = spill_compute_prefix_keep(image, base_spec.base_tokens, img_keep, total_keep) &&
+                           img_keep == base_spec.keep_bytes;
+            for (size_t j = 0; hash_ok && j < image.kv.size(); ++j)
+                if (spill_hash_kv_prefix(image.kv[j], img_keep[j]) != base_spec.prefix_hash64[j]) hash_ok = false;
+            if (!hash_ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                const size_t bi = base_index_locked(bid);
+                if (bi != SIZE_MAX && bases_[bi].in_flight > 0) --bases_[bi].in_flight;
+                maybe_gc_base_locked(bid);
+                continue;
+            }
+            const uint64_t delta_need = (image.bytes() > total_keep ? (uint64_t) (image.bytes() - total_keep) : 0) +
+                                        (uint64_t(1) << 20);
+            uint64_t serial = 0;
+            std::filesystem::path f;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!enabled_locked()) {
+                    const size_t bi = base_index_locked(bid);
+                    if (bi != SIZE_MAX && bases_[bi].in_flight > 0) --bases_[bi].in_flight;
+                    maybe_gc_base_locked(bid);
+                    error = "the SSD tier is off";
+                    return false;
+                }
+                if (delta_need > budget_.cap || !reserve_locked(delta_need, image, error)) {
+                    const size_t bi = base_index_locked(bid);
+                    if (bi != SIZE_MAX && bases_[bi].in_flight > 0) --bases_[bi].in_flight;
+                    maybe_gc_base_locked(bid);
+                    if (error.empty()) error = "larger than the whole SSD tier";
+                    return false;
+                }
+                serial = next_serial_++;
+                f = ns_.delta_file_for(serial);
+            }
+            size_t written = 0;
+            const bool ok = spill_delta_file_write(f.string(), image, base_spec, id, written, error);
+            if (!ok) {
+                std::error_code ec;
+                std::filesystem::remove(f, ec);
+            }
+            Entry e;
+            if (ok) {
+                e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
+#ifdef STRATA_WITH_LOOP
+                e.loop_key = image.loop_key;
+#endif
+                e.is_delta = true; e.base_id = bid; e.base_tokens = base_spec.base_tokens;
+                e.live = stub(image.live);
+                for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            budget_.finish(delta_need, ok ? written : 0);
+            const size_t bi = base_index_locked(bid);
+            if (bi != SIZE_MAX && bases_[bi].in_flight > 0) --bases_[bi].in_flight;
+            if (!ok || bi == SIZE_MAX) {
+                if (ok) { std::error_code ec; std::filesystem::remove(f, ec); budget_.drop(written); error = "delta base vanished"; }
+                maybe_gc_base_locked(bid);
+                return false;
+            }
+            if (ns_.persistent() && !meta_write(f, e, id)) {
+                std::error_code ec;
+                std::filesystem::remove(f, ec);
+                budget_.drop(written);
+                maybe_gc_base_locked(bid);
+                error = "the entry's index file could not be written";
+                return false;
+            }
+            ++bases_[bi].refcount;
+            e.used = ++tick_;
+            for (size_t i = entries_.size(); i-- > 0;)
+                if (entries_[i].in_flight == 0 && superseded_by(entries_[i], image)) drop_locked(i);
+            entries_.push_back(std::move(e));
+            trim_over_budget_locked(serial);
+            if (serial_out) *serial_out = serial;
+            return true;
+        }
+
+        // 2) Otherwise check if `image` shares >= min_prefix tokens with a RAM prefix hint or another non-superseded SSD entry.
+        int64_t best_common = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!enabled_locked() || !cow_delta_) return false;
+            for (const auto& h : prefix_hints_) {
+                if (h.cvec != image.cvec) continue;
+#ifdef STRATA_WITH_LOOP
+                if (h.loop_key != image.loop_key) continue;
+#endif
+                best_common = std::max(best_common, common_prefix_len(image.live.ids, image.live.imgs, h.ids, h.imgs));
+            }
+            for (const auto& en : entries_) {
+                if (en.cvec != image.cvec || superseded_by(en, image)) continue;
+#ifdef STRATA_WITH_LOOP
+                if (en.loop_key != image.loop_key) continue;
+#endif
+                best_common = std::max(best_common, common_prefix_len(image.live.ids, image.live.imgs, en.live.ids, en.live.imgs));
+            }
+        }
+        const int64_t safe_common = (best_common >= (int64_t) image.live.ids.size() && best_common > 0)
+            ? (best_common - 1) : best_common;
+        const int64_t p_aligned = (safe_common / align) * align;
+        if (p_aligned < min_prefix) return false;   // no error -> fall back cleanly to standard STRSESS session write
+
+        SpillPrefixSpec spec;
+        if (!spill_build_prefix_spec(image, 0, p_aligned, spec)) return false;
+
+        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20) +
+                              (uint64_t) spec.prefix_ids.size() * sizeof(int32_t) + 65536;
+        uint64_t base_id = 0, serial = 0;
+        std::filesystem::path base_f, delta_f;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+            if (need > budget_.cap) return false;   // fall back cleanly to single .session cap check
+            if (!reserve_locked(need, image, error)) return false;
+            base_id = next_base_id_++;
+            serial = next_serial_++;
+            base_f = ns_.base_file_for(base_id);
+            delta_f = ns_.delta_file_for(serial);
+        }
+        spec.base_id = base_id;
+        size_t base_written = 0, delta_written = 0;
+        bool ok = spill_base_file_write(base_f.string(), image, spec, id, base_written, error);
+        if (ok) ok = spill_delta_file_write(delta_f.string(), image, spec, id, delta_written, error);
+        if (!ok) {
+            std::error_code ec;
+            std::filesystem::remove(delta_f, ec);
+            std::filesystem::remove(base_f, ec);
+        }
+        Entry e;
+        if (ok) {
+            e.serial = serial; e.file = delta_f; e.bytes = delta_written; e.cvec = image.cvec;
+#ifdef STRATA_WITH_LOOP
+            e.loop_key = image.loop_key;
+#endif
+            e.is_delta = true; e.base_id = base_id; e.base_tokens = p_aligned;
+            e.live = stub(image.live);
+            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        budget_.finish(need, ok ? (base_written + delta_written) : 0);
+        if (!ok) return false;
+        if (ns_.persistent() && !meta_write(delta_f, e, id)) {
+            std::error_code ec;
+            std::filesystem::remove(delta_f, ec);
+            std::filesystem::remove(base_f, ec);
+            budget_.drop(base_written + delta_written);
+            error = "the entry's index file could not be written";
+            return false;
+        }
+        bases_.push_back(BaseEntry{std::move(spec), base_f, base_written, 1, 0});
+        e.used = ++tick_;
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (entries_[i].in_flight == 0 && superseded_by(entries_[i], image)) drop_locked(i);
+        entries_.push_back(std::move(e));
+        trim_over_budget_locked(serial);
+        if (serial_out) *serial_out = serial;
+        return true;
     }
     static bool matches(const Entry& e, const SavedConversation& s, size_t bytes) {
         auto same = [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
@@ -542,10 +1032,12 @@ private:
                std::equal(e.checkpoints.begin(), e.checkpoints.end(), s.checkpoints.begin(), s.checkpoints.end(), same);
     }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
-    size_t lru_locked() const {
-        size_t b = 0;
-        for (size_t i = 1; i < entries_.size(); ++i)
-            if (entries_[i].used < entries_[b].used) b = i;
+    size_t lru_locked(uint64_t skip_serial = 0) const {
+        size_t b = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].in_flight > 0 || (skip_serial != 0 && entries_[i].serial == skip_serial)) continue;
+            if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
+        }
         return b;
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
@@ -576,19 +1068,34 @@ private:
         for (const auto& k : c.imgs) { put_pod(b, k.start); put_pod(b, k.hash); }
     }
     static bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id) {
+        std::string b;
+        if (e.is_delta) {
+            b = "SPM3";
+            put_pod(b, id.model); put_pod(b, id.config);
+            put_pod(b, (uint8_t) e.cvec);
 #ifdef STRATA_WITH_LOOP
-        std::string b = e.loop_key != 0 ? "SPM2" : "SPM1";
+            put_pod(b, e.loop_key);
 #else
-        std::string b = "SPM1";
+            put_pod(b, uint64_t(0));
 #endif
-        put_pod(b, id.model); put_pod(b, id.config);
+            put_pod(b, e.bytes);
+            put_pod(b, e.base_id);
+            put_pod(b, e.base_tokens);
+        } else {
 #ifdef STRATA_WITH_LOOP
-        put_pod(b, (uint8_t) e.cvec);
-        if (e.loop_key != 0) put_pod(b, e.loop_key);
-        put_pod(b, e.bytes);
+            b = e.loop_key != 0 ? "SPM2" : "SPM1";
 #else
-        put_pod(b, (uint8_t) e.cvec); put_pod(b, e.bytes);
+            b = "SPM1";
 #endif
+            put_pod(b, id.model); put_pod(b, id.config);
+#ifdef STRATA_WITH_LOOP
+            put_pod(b, (uint8_t) e.cvec);
+            if (e.loop_key != 0) put_pod(b, e.loop_key);
+            put_pod(b, e.bytes);
+#else
+            put_pod(b, (uint8_t) e.cvec); put_pod(b, e.bytes);
+#endif
+        }
         put_ckpt(b, e.live);
         put_pod(b, (uint64_t) e.checkpoints.size());
         for (const auto& c : e.checkpoints) put_ckpt(b, c);
@@ -638,14 +1145,43 @@ private:
             for (size_t i = 5; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
             return true;
         };
+        auto base_id_of = [](const fs::path& p, uint64_t& out) {
+            const std::string n = p.stem().string();   // prefix-<base_id>
+            if (n.size() < 8 || n.compare(0, 7, "prefix-") != 0) return false;
+            out = 0;
+            for (size_t i = 7; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
+            return true;
+        };
+        // Inspect existing prefix-<base_id>.base files first so SPM3 delta entries can bind to them.
+        std::vector<BaseEntry> found_bases;
+        for (const auto& p : all) {
+            if (p.extension() != ".base") continue;
+            uint64_t bid = 0;
+            std::error_code e2;
+            SpillPrefixSpec spec;
+            uint64_t fbytes = 0;
+            std::string berr;
+            if (base_id_of(p, bid) && fs::is_regular_file(p, e2) &&
+                spill_base_file_inspect(p.string(), id, spec, fbytes, berr) && spec.base_id == bid) {
+                found_bases.push_back(BaseEntry{std::move(spec), p, fbytes, 0, 0});
+            } else {
+                fs::remove(p, e2);
+            }
+        }
+        auto find_found_base = [&](uint64_t bid) -> BaseEntry* {
+            for (auto& b : found_bases) if (b.spec.base_id == bid) return &b;
+            return nullptr;
+        };
         std::vector<uint64_t> seen;
         for (const auto& p : all) {
             if (p.extension() != ".meta") continue;
             uint64_t serial = 0;
             std::error_code e2;
             const fs::path sess = fs::path(p).replace_extension(".session");
-            bool good = serial_of(p, serial) && fs::is_regular_file(sess, e2) && fs::is_regular_file(p, e2);
+            const fs::path delt = fs::path(p).replace_extension(".delta");
+            bool good = serial_of(p, serial) && fs::is_regular_file(p, e2);
             Found f;
+            fs::path target_file = sess;
             if (good) {
                 std::string b;
                 if (std::FILE* fp = std::fopen(p.string().c_str(), "rb")) {
@@ -659,44 +1195,85 @@ private:
                     if (std::ferror(fp)) good = false;
                 } else good = false;
                 Rd r{b};
+                const bool is_v3 = b.size() >= 4 && b.compare(0, 4, "SPM3") == 0;
 #ifdef STRATA_WITH_LOOP
                 const bool is_v2 = b.size() >= 4 && b.compare(0, 4, "SPM2") == 0;
-                good = good && (is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
+                good = good && (is_v3 || is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
 #else
-                good = good && b.compare(0, 4, "SPM1") == 0;
+                good = good && (is_v3 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
 #endif
                 if (good) {
                     r.at = 4;
                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
                     const auto cvec = r.pod<uint8_t>();
                     f.e.cvec = cvec != 0;
+                    if (is_v3) {
+                        const uint64_t lk_val = r.pod<uint64_t>();
 #ifdef STRATA_WITH_LOOP
-                    f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
+                        f.e.loop_key = lk_val;
+#else
+                        (void) lk_val;
 #endif
-                    f.e.bytes = r.pod<uint64_t>();
-                    good = !r.bad && cvec <= 1 && model == id.model && config == id.config && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
-                           get_ckpt(r, f.e.live, f.e.bytes);
+                        f.e.bytes = r.pod<uint64_t>();
+                        f.e.is_delta = true;
+                        f.e.base_id = r.pod<uint64_t>();
+                        f.e.base_tokens = r.pod<int64_t>();
+                        target_file = delt;
+                        BaseEntry* be = find_found_base(f.e.base_id);
+                        good = !r.bad && cvec <= 1 && model == id.model && config == id.config &&
+                               be != nullptr && be->spec.base_tokens == f.e.base_tokens &&
+                               fs::is_regular_file(delt, e2) && fs::file_size(delt, e2) == f.e.bytes && !e2 &&
+                               get_ckpt(r, f.e.live, f.e.bytes);
+                    } else {
+#ifdef STRATA_WITH_LOOP
+                        f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
+#endif
+                        f.e.bytes = r.pod<uint64_t>();
+                        target_file = sess;
+                        good = !r.bad && cvec <= 1 && model == id.model && config == id.config &&
+                               fs::is_regular_file(sess, e2) && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
+                               get_ckpt(r, f.e.live, f.e.bytes);
+                    }
                     const uint64_t nc = good ? r.pod<uint64_t>() : 0;
                     // Even a one-token stub needs two counts and an id. Check before allocating checkpoints.
                     good = good && !r.bad && nc <= (r.b.size() - r.at) / 20;
                     for (uint64_t i = 0; good && i < nc; ++i) { ConversationCheckpoint c; good = get_ckpt(r, c, f.e.bytes); if (good) f.e.checkpoints.push_back(std::move(c)); }
                     good = good && !r.bad && r.at == b.size();
                 }
-                if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
+                if (good) { f.e.serial = serial; f.e.file = target_file; f.t = fs::last_write_time(p, e2); good = !e2; }
             }
-            if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
-            else {
+            if (good) {
+                if (f.e.is_delta) {
+                    if (BaseEntry* be = find_found_base(f.e.base_id)) ++be->refcount;
+                }
+                seen.push_back(serial);
+                found.push_back(std::move(f));
+            } else {
                 std::fprintf(stderr, "strata: discarding invalid or incompatible SSD conversation index/session pair; "
                                      "requests can fall back to prefill\n");
-                fs::remove(p, e2); fs::remove(sess, e2);
+                fs::remove(p, e2); fs::remove(sess, e2); fs::remove(delt, e2);
             }
         }
-        for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
+        std::vector<uint64_t> seen_bases;
+        for (auto& b : found_bases) {
+            if (b.refcount > 0) {
+                seen_bases.push_back(b.spec.base_id);
+                if (b.spec.base_id >= next_base_id_) next_base_id_ = b.spec.base_id + 1;
+                budget_.used += b.bytes;
+                bases_.push_back(std::move(b));
+            } else {
+                std::error_code e2;
+                fs::remove(b.file, e2);
+            }
+        }
+        for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session/.delta without index, orphaned .base, leftover tmp)
             if (p.filename() == ".lock") continue;
-            uint64_t serial = 0;
-            const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
-                                std::find(seen.begin(), seen.end(), serial) != seen.end();
-            if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
+            uint64_t serial = 0, bid = 0;
+            const bool listed_conv = (p.extension() == ".meta" || p.extension() == ".session" || p.extension() == ".delta") &&
+                                     serial_of(p, serial) && std::find(seen.begin(), seen.end(), serial) != seen.end();
+            const bool listed_base = p.extension() == ".base" && base_id_of(p, bid) &&
+                                     std::find(seen_bases.begin(), seen_bases.end(), bid) != seen_bases.end();
+            if (!listed_conv && !listed_base) { std::error_code e2; fs::remove_all(p, e2); }
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
@@ -705,15 +1282,23 @@ private:
             budget_.used += f.e.bytes;
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
+        trim_over_budget_locked(0);
         return entries_.size();
     }
     void drop_locked(size_t i) {
-        std::error_code ec;
-        std::filesystem::remove(meta_path(entries_.at(i).file), ec);
-        std::filesystem::remove(entries_.at(i).file, ec);
-        budget_.drop(entries_[i].bytes);
+        const Entry doomed = std::move(entries_.at(i));
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+        std::error_code ec;
+        std::filesystem::remove(meta_path(doomed.file), ec);
+        std::filesystem::remove(doomed.file, ec);
+        budget_.drop(doomed.bytes);
+        if (doomed.is_delta) {
+            const size_t bi = base_index_locked(doomed.base_id);
+            if (bi != SIZE_MAX) {
+                if (bases_[bi].refcount > 0) --bases_[bi].refcount;
+                if (bases_[bi].refcount == 0 && bases_[bi].in_flight == 0) erase_base_locked(bi);
+            }
+        }
     }
     static ConversationCheckpoint stub(const ConversationCheckpoint& c) {
         ConversationCheckpoint s;
@@ -725,8 +1310,172 @@ private:
     SpillNamespace ns_;
     SpillBudget budget_;
     std::vector<Entry> entries_;
-    uint64_t next_serial_ = 1, tick_ = 0;
+    std::vector<BaseEntry> bases_;
+    std::vector<PrefixHint> prefix_hints_;
+    uint64_t next_serial_ = 1, next_base_id_ = 1, tick_ = 0;
+    bool cow_delta_ = true;
+    int64_t min_delta_prefix_tokens_ = 4096;
 };
+
+/// Collect compact deduplicated shared-prefix hints across parked RAM conversations (+ optional outgoing live/incoming)
+/// so the background spill writer can immediately split newly spilled conversations sharing a common prefix.
+inline std::vector<ConversationSpill::PrefixHint> spill_collect_prefix_hints(
+    const ConversationCache& cache, const std::vector<int32_t>& live_ids,
+    const std::vector<ConversationImageKey>& live_imgs, bool live_cvec,
+#ifdef STRATA_WITH_LOOP
+    uint64_t live_loop_key = 0,
+#endif
+    const SavedConversation* incoming = nullptr) {
+    struct Stub {
+        const std::vector<int32_t>* ids;
+        const std::vector<ConversationImageKey>* imgs;
+        bool cvec;
+#ifdef STRATA_WITH_LOOP
+        uint64_t loop_key;
+#endif
+    };
+    std::vector<Stub> items;
+    items.reserve(cache.size() + 2);
+    for (size_t i = 0; i < cache.size(); ++i) {
+        const auto& e = cache.entry_at(i);
+        if (e.stage_images.empty() && !e.live.ids.empty()) {
+#ifdef STRATA_WITH_LOOP
+            items.push_back({&e.live.ids, &e.live.imgs, e.cvec, e.loop_key});
+#else
+            items.push_back({&e.live.ids, &e.live.imgs, e.cvec});
+#endif
+        }
+    }
+    if (!live_ids.empty()) {
+#ifdef STRATA_WITH_LOOP
+        items.push_back({&live_ids, &live_imgs, live_cvec, live_loop_key});
+#else
+        items.push_back({&live_ids, &live_imgs, live_cvec});
+#endif
+    }
+    if (incoming != nullptr && incoming->stage_images.empty() && !incoming->live.ids.empty()) {
+#ifdef STRATA_WITH_LOOP
+        items.push_back({&incoming->live.ids, &incoming->live.imgs, incoming->cvec, incoming->loop_key});
+#else
+        items.push_back({&incoming->live.ids, &incoming->live.imgs, incoming->cvec});
+#endif
+    }
+    std::vector<ConversationSpill::PrefixHint> out;
+    auto common_of = [](const Stub& a, const Stub& b) -> size_t {
+        if (a.cvec != b.cvec) return 0;
+#ifdef STRATA_WITH_LOOP
+        if (a.loop_key != b.loop_key) return 0;
+#endif
+        const size_t n = std::min(a.ids->size(), b.ids->size());
+        size_t same = 0;
+        while (same < n && (*a.ids)[same] == (*b.ids)[same]) ++same;
+        size_t ja = 0, jb = 0;
+        while (ja < a.imgs->size() && (*a.imgs)[ja].start < (int64_t) same &&
+               jb < b.imgs->size() && (*b.imgs)[jb].start < (int64_t) same) {
+            if ((*a.imgs)[ja] == (*b.imgs)[jb]) { ++ja; ++jb; continue; }
+            const int64_t cut = std::min((*a.imgs)[ja].start, (*b.imgs)[jb].start);
+            return (size_t) std::max<int64_t>(0, cut);
+        }
+        if (ja < a.imgs->size() && (*a.imgs)[ja].start < (int64_t) same)
+            same = (size_t) std::max<int64_t>(0, (*a.imgs)[ja].start);
+        if (jb < b.imgs->size() && (*b.imgs)[jb].start < (int64_t) same)
+            same = (size_t) std::max<int64_t>(0, (*b.imgs)[jb].start);
+        return same;
+    };
+    for (size_t i = 0; i < items.size(); ++i) {
+        for (size_t j = i + 1; j < items.size(); ++j) {
+            const size_t c = common_of(items[i], items[j]);
+            if (c < 4) continue;
+            bool dup = false;
+            for (const auto& existing : out) {
+                if (existing.cvec == items[i].cvec &&
+#ifdef STRATA_WITH_LOOP
+                    existing.loop_key == items[i].loop_key &&
+#endif
+                    existing.ids.size() == c &&
+                    std::equal(existing.ids.begin(), existing.ids.end(), items[i].ids->begin())) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            ConversationSpill::PrefixHint h;
+            h.ids.assign(items[i].ids->begin(), items[i].ids->begin() + (std::ptrdiff_t) c);
+            for (const auto& im : *items[i].imgs)
+                if (im.start < (int64_t) c) h.imgs.push_back(im);
+            h.cvec = items[i].cvec;
+#ifdef STRATA_WITH_LOOP
+            h.loop_key = items[i].loop_key;
+#endif
+            out.push_back(std::move(h));
+        }
+    }
+    return out;
+}
+
+/// Find a parked RAM conversation in `cache` matching `info.spec` (exact ids, imgs, cvec, loop_key, geometry,
+/// per-layer KV layout, and exact `prefix_hash64[]`), populating `donor_view_out` with a zero-copy CoW view
+/// (independent of `cache`'s internal deque) and returning the donor's serial (0 if no matching RAM donor).
+inline uint64_t spill_find_ram_cow_donor(const ConversationCache& cache, const ConversationSpill::DeltaInfo& info,
+                                         SavedConversation& donor_view_out) {
+    donor_view_out = {};
+    if (!info.is_delta || info.spec.base_tokens <= 0 || info.spec.layers.empty()) return 0;
+    const auto& spec = info.spec;
+    for (size_t i = cache.size(); i-- > 0;) {
+        const SavedConversation& e = cache.entry_at(i);
+        if (!e.stage_images.empty() || e.cvec != spec.cvec ||
+            e.geometry != spec.geometry || e.layer_lo != spec.layer_lo || e.layer_hi != spec.layer_hi ||
+            e.kv.size() != spec.layers.size() || (int64_t) e.live.ids.size() < spec.base_tokens)
+            continue;
+#ifdef STRATA_WITH_LOOP
+        if (e.loop_key != spec.loop_key) continue;
+#endif
+        if (!std::equal(spec.prefix_ids.begin(), spec.prefix_ids.end(), e.live.ids.begin())) continue;
+        size_t ia = 0, ib = 0;
+        bool imgs_ok = true;
+        while (ia < spec.prefix_imgs.size() && spec.prefix_imgs[ia].start < spec.base_tokens) {
+            if (ib >= e.live.imgs.size() || e.live.imgs[ib].start >= spec.base_tokens ||
+                !(spec.prefix_imgs[ia] == e.live.imgs[ib])) { imgs_ok = false; break; }
+            ++ia; ++ib;
+        }
+        if (!imgs_ok || (ib < e.live.imgs.size() && e.live.imgs[ib].start < spec.base_tokens)) continue;
+        bool layers_ok = true;
+        for (size_t j = 0; j < e.kv.size(); ++j) {
+            const auto& k = e.kv[j];
+            const auto& d = spec.layers[j];
+            const auto& keep = spec.keep_bytes[j];
+            if (k.format != d.format || k.heads != d.heads || k.head_dim != d.head_dim ||
+                k.page_size != d.page_size || k.idx_dim != d.idx_dim || k.cells < spec.base_tokens ||
+                k.k.size() < keep[0] || k.v.size() < keep[1] || k.k_scale.size() < keep[2] ||
+                k.v_scale.size() < keep[3] || k.pooled.size() < keep[4]) {
+                layers_ok = false;
+                break;
+            }
+            if (spill_hash_kv_prefix(k, keep) != spec.prefix_hash64[j]) {
+                layers_ok = false;
+                break;
+            }
+        }
+        if (!layers_ok) continue;
+        // Build an independent zero-copy CoW view immune to deque element shifts during evict_for_ram.
+        SavedConversation view;
+        view.geometry = e.geometry;
+        view.layer_lo = e.layer_lo;
+        view.layer_hi = e.layer_hi;
+        view.cvec = e.cvec;
+#ifdef STRATA_WITH_LOOP
+        view.loop_key = e.loop_key;
+#endif
+        view.live.ids.assign(e.live.ids.begin(), e.live.ids.begin() + (std::ptrdiff_t) spec.base_tokens);
+        for (const auto& im : e.live.imgs)
+            if (im.start < spec.base_tokens) view.live.imgs.push_back(im);
+        view.kv.reserve(e.kv.size());
+        for (const auto& k : e.kv) view.kv.push_back(k.share_cow());
+        donor_view_out = std::move(view);
+        return cache.serial_at(i);
+    }
+    return 0;
+}
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same
 /// steering): for the images the background writer still holds in RAM.  {tokens, live}; tokens 0 = none.

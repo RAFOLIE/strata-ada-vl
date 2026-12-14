@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -22,6 +23,33 @@ void check(const char* what) {
 
 constexpr int RT = 1024;   // the resolve block
 static_assert(RT == kKvStreamMinSlots, "kKvStreamMinSlots must match resolve block size RT");
+
+// P1-3A: Sink + Recency CLOCK protection windows (in blocks; parsed once on host from env, passed by value into
+// resolve kernels so CUDA graph captures remain 100% zero-allocation and device-only on replay).
+std::atomic<int> g_sink_blocks{-1};
+std::atomic<int> g_recency_blocks{-1};
+
+int kv_sink_blocks() {
+    int v = g_sink_blocks.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_KV_SINK_BLOCKS");
+        const int parsed = (e && e[0]) ? std::atoi(e) : 0;      // opt-in (0 = off; ABBA deep -3.25% at 1024/2048)
+        v = parsed > 0 ? parsed : 0;
+        g_sink_blocks.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+int kv_recency_blocks() {
+    int v = g_recency_blocks.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_KV_RECENCY_BLOCKS");
+        const int parsed = (e && e[0]) ? std::atoi(e) : 0;      // opt-in (0 = off; ABBA deep -3.25% at 1024/2048)
+        v = parsed > 0 ? parsed : 0;
+        g_recency_blocks.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
 
 // The per-block byte runs of the (up to four) pool arrays: block b of array i is bytes [b * len, (b + 1) * len).
 struct Runs {
@@ -90,15 +118,21 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 }
 
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
-                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size,
+                                             int sink_blocks, int recency_blocks) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2).
+    //    Also compute max_block from `steps` in registers (zero allocation, CUDA-graph-safe).
     int lookups = 0;
+    int max_block = 0;
     for (int q = 0; q < n_q; ++q) {
+        const int n_kv = steps[q * kStepCount + kStepNKv];
+        const int mb = n_kv > 0 ? (n_kv - 1) / page_size : 0;
+        if (mb > max_block) max_block = mb;
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
@@ -116,17 +150,40 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     }
     if (lookups > 0) atomicAdd(&s_lookups, lookups);   // (#783, stuchapin909) most threads see none: skip the shared atomic
     __syncthreads();
-    // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
-    //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
+    // 2. one victim per miss: a 2-phase clock sweep from the hand. A slot this call uses (stamp == epoch) is never
+    //    taken; an unprotected referenced one loses its bit as the hand passes it and is taken on the next pass.
+    //    When active_slots > 4096 and max_block >= n, Phase 1 protects sink [0, sink_b) and recency
+    //    [max_block - rec_b, max_block] blocks (clamped to sink_b + rec_b <= n / 4) without clearing their
+    //    reference bits; Phase 2 drops protection if got < need to guarantee termination and zero overflow.
     const int need = s_nmiss;
     const int ctl_active = m.ctl[kKvCtlActiveSlots];
     const int n = (ctl_active >= RT && ctl_active <= (int) m.n_slots) ? ctl_active : (int) m.n_slots;
+    int sink_b = sink_blocks > 0 ? sink_blocks : 0;
+    int rec_b = recency_blocks > 0 ? recency_blocks : 0;
+    const bool protect_on = (n > 4096) && (max_block >= n) && (sink_b > 0 || rec_b > 0);
+    if (protect_on) {
+        const int max_prot = n / 4;
+        const long long sum = (long long) sink_b + (long long) rec_b;
+        if (sum > max_prot) {
+            sink_b = (int) (((long long) sink_b * max_prot) / sum);
+            rec_b = max_prot - sink_b;
+        }
+    } else {
+        sink_b = 0;
+        rec_b = 0;
+    }
+    const int rec_lo = rec_b > 0 ? (max_block - rec_b) : 0x7fffffff;
+    const int p1_end = ((2 * n + RT - 1) / RT) * RT;
+    const int max_scan = protect_on ? (p1_end + 2 * n) : (3 * n);
     int hand = m.ctl[1], got = 0;
     if (hand < 0 || hand >= n) hand = (hand >= 0) ? (hand % n) : 0;
-    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+    for (int scanned = 0; got < need && scanned < max_scan; scanned += RT) {
+        const bool protect_phase = protect_on && (scanned < p1_end);
         const int j = (int) (((long long) hand + threadIdx.x) % n);
         const bool mine = m.slot_stamp[j] == epoch;
-        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        const int old_b = m.slot_block[j];
+        const bool prot = protect_phase && old_b >= 0 && (old_b < sink_b || old_b >= rec_lo);
+        const bool cand = !mine && !prot && (old_b < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;
@@ -138,14 +195,14 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
             m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
-        } else if (threadIdx.x < cut && !mine) {
+        } else if (threadIdx.x < cut && !mine && !prot) {
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
         hand = (int) (((long long) hand + cut) % n);
         __syncthreads();
     }
-    // 3. re-point the table; the copy kernel fills the slots
+    // 3. re-point the table; the copy kernel fills the slots (v7 M4 rule: slot_ref stays 1 on insert!)
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
@@ -172,8 +229,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
 
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
-                                                     int page_size) {
-    resolve_body(m, ids, steps, n_q, cap, page_size);
+                                                     int page_size, int sink_blocks, int recency_blocks) {
+    resolve_body(m, ids, steps, n_q, cap, page_size, sink_blocks, recency_blocks);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
@@ -196,13 +253,15 @@ static_assert(sizeof(KvCopyGroups) <= 2048, "sm_86 4KB kernel param limit");
 
 // One block per distinct streamed slot: resolves all ntok[g] contiguous rows of slot g in a single epoch.
 __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
-                                                            const int32_t* __restrict__ steps, int cap, int page_size) {
+                                                            const int32_t* __restrict__ steps, int cap, int page_size,
+                                                            int sink_blocks, int recency_blocks) {
     const unsigned g = blockIdx.x;
     if ((int) g >= mg.ng) return;
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size,
+                 sink_blocks, recency_blocks);
 }
 
 // Fixed indices keep the four-run parameter in registers instead of a per-thread stack copy.
@@ -289,6 +348,22 @@ __global__ void __launch_bounds__(256) shrink_slots_kernel(KvStreamMap m, int ol
     }
 }
 
+__global__ void __launch_bounds__(256) invalidate_from_kernel(KvStreamMap m, int32_t from_block) {
+    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long st = (long long) gridDim.x * blockDim.x;
+    for (long long s = i0; s < m.n_slots; s += st) {
+        const int32_t b = m.slot_block[s];
+        if (b >= from_block) {
+            if ((int64_t) b < m.n_blocks && m.page_table[b] == (int32_t) s) {
+                m.page_table[b] = -1;
+            }
+            m.slot_block[s] = -1;
+            m.slot_stamp[s] = -1;
+            m.slot_ref[s] = 0;
+        }
+    }
+}
+
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
@@ -354,6 +429,23 @@ void kv_stream_shrink_slots(const KvStreamMap& m, int old_slots, int new_slots, 
     check("shrink_slots");
 }
 
+void kv_stream_invalidate_from(const KvStreamMap& m, int32_t from_block, void* stream) {
+    if (!m.page_table || !m.slot_block || !m.slot_stamp || !m.slot_ref || !m.ctl) {
+        std::fprintf(stderr, "kv_stream_invalidate_from: null map pointer\n");
+        std::exit(1);
+    }
+    if (m.n_slots <= 0 || m.n_blocks <= 0) return;
+    const int32_t fb = from_block < 0 ? 0 : from_block;
+    if ((int64_t) fb >= m.n_blocks) return;
+    invalidate_from_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(m, fb);
+    check("invalidate_from");
+}
+
+void kv_stream_set_protect(int sink_blocks, int recency_blocks) {
+    g_sink_blocks.store(sink_blocks < 0 ? -1 : sink_blocks, std::memory_order_relaxed);
+    g_recency_blocks.store(recency_blocks < 0 ? -1 : recency_blocks, std::memory_order_relaxed);
+}
+
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream) {
@@ -370,9 +462,16 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size,
+                                                        kv_sink_blocks(), kv_recency_blocks());
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    static const unsigned copy_ctas = [] {
+        const char* v = std::getenv("STRATA_KV_COPY_CTAS");
+        if (!v || !*v) return 96u;
+        const int n = std::atoi(v);
+        return (n >= 16 && n <= 512) ? (unsigned) n : 96u;
+    }();
+    copy_kernel<<<copy_ctas, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
 }
 
@@ -412,7 +511,8 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
-    resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+    resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size,
+                                                          kv_sink_blocks(), kv_recency_blocks());
     check("resolve groups");
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);

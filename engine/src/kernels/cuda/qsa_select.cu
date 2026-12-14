@@ -2127,7 +2127,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
 // to lane 0 in head order (three more).  Every sum adds the same two operands as block_scores_kernel's warp_sum at the
 // same level (float add commutes), the dot expression is the same text in the same file, the relu-and-add runs over the
 // heads in the same order: the same score bits.  The tail block and the +1e9 are as in the multi kernel.
-template <int NQ>
+template <int NQ, bool LDCS = false>
 __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__ pooled,
                                                        const float* __restrict__ dead,
                                                        const float* __restrict__ q_idx,
@@ -2154,7 +2154,12 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
     const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
-        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        const float4* kp_ptr = reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+#if !defined(__HIPCC__)
+        const float4 kp = LDCS ? __ldcs(kp_ptr) : *kp_ptr;
+#else
+        const float4 kp = *kp_ptr;
+#endif
 #pragma unroll
         for (int qi = 0; qi < NQ; ++qi) {
             if (qi >= nq) break;
@@ -2193,13 +2198,13 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
     }
 }
 
-template <int NQ>
+template <int NQ, bool LDCS = false>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(const float* __restrict__ pooled,
                                                                              const float* __restrict__ dead,
                                                                              const float* __restrict__ q_idx,
                                                                              const int32_t* __restrict__ steps, int nq,
                                                                              int64_t max_blocks, float* __restrict__ out) {
-    block_scores_rows_body<NQ>(pooled, dead, q_idx, steps, nq, max_blocks, out);
+    block_scores_rows_body<NQ, LDCS>(pooled, dead, q_idx, steps, nq, max_blocks, out);
 }
 
 // Slot-grouped block scores: blockIdx.y selects one slot group g, reading that slot's pooled/dead
@@ -3363,12 +3368,29 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return true;
     if (nq > 4 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    static const unsigned rows_ctas = [] {
+        const char* v = std::getenv("STRATA_QSA_ROWS_CTAS");
+        if (!v || !*v) return 256u;
+        const int n = std::atoi(v);
+        return (n >= 32 && n <= 4096) ? (unsigned) n : 256u;
+    }();
+    static const bool rows_ldcs = [] {
+        const char* v = std::getenv("STRATA_QSA_ROWS_LDCS");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
     cudaStream_t st = (cudaStream_t) stream;
     const int n = (int) nq;
-    if (n == 1) block_scores_rows_kernel<1><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else if (n == 2) block_scores_rows_kernel<2><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else if (n == 3) block_scores_rows_kernel<3><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else block_scores_rows_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    if (rows_ldcs) {
+        if (n == 1) block_scores_rows_kernel<1, true><<<rows_ctas, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+        else if (n == 2) block_scores_rows_kernel<2, true><<<rows_ctas, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+        else if (n == 3) block_scores_rows_kernel<3, true><<<rows_ctas, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+        else block_scores_rows_kernel<4, true><<<rows_ctas, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    } else {
+        if (n == 1) block_scores_rows_kernel<1, false><<<rows_ctas, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+        else if (n == 2) block_scores_rows_kernel<2, false><<<rows_ctas, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+        else if (n == 3) block_scores_rows_kernel<3, false><<<rows_ctas, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+        else block_scores_rows_kernel<4, false><<<rows_ctas, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -3937,19 +3959,42 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
     }
 }
 
-bool topk_split_device() {
-    static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
+bool sm89_topk_split_default(int major, int minor) {
+    static const bool perf_on = [] {
+        const char* e = std::getenv("STRATA_SM89_PERF");
+        const char* d = std::getenv("STRATA_DEFAULTS");
+        return (e == nullptr || e[0] != '0') && !(d != nullptr && std::strcmp(d, "026") == 0);
+    }();
+    return strata::cc_of(major, minor) == 89 && perf_on;
+}
+
+// Minimum max_blocks to run qsa_block_topk_split on the current device, or -1 if disabled.
+// Explicit STRATA_TOPK_SPLIT=0|1 always wins. Auto-enables on sm_75 (>=16384 blocks) and
+// sm_89 (>=32768 blocks = 128K+ tier; Stage 1 probe proved 0-ULP & -40.7%..-70.4% scores+topk).
+// STRATA_TOPK_SPLIT_MIN_BLOCKS overrides the block threshold cleanly for ABBA sweeps (e.g. 32768 vs 65536).
+int64_t topk_split_min_blocks() {
+    static int mode[64] = {};   // 0 unknown, 1 enabled (sm75/explicit=1 -> 16384), 2 enabled (sm89 -> 32768), 3 off
     static const int env = [] { const char* v = std::getenv("STRATA_TOPK_SPLIT"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
-    if (env == 0) return false;
+    static const int64_t min_env = [] {
+        const char* v = std::getenv("STRATA_TOPK_SPLIT_MIN_BLOCKS");
+        if (!v || !*v) return (int64_t) -1;
+        const int64_t n = (int64_t) std::atoll(v);
+        return n > 0 ? n : (int64_t) -1;
+    }();
+    if (env == 0) return -1;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return -1; }
+    if (mode[dev] == 0) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (env == 1 || strata::sm75_default(major, minor)) ? 1 : 2;   // Turing, STRATA_SM75_PERF=1
+        if (env == 1 || strata::sm75_default(major, minor)) mode[dev] = 1;
+        else if (sm89_topk_split_default(major, minor)) mode[dev] = 2;
+        else mode[dev] = 3;
     }
-    return ok[dev] == 1;
+    if (mode[dev] == 3) return -1;
+    if (min_env > 0) return min_env;
+    return mode[dev] == 2 ? (int64_t) 32768 : (int64_t) 16384;
 }
 
 bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -4212,9 +4257,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         return;
 #endif
 #if !defined(__HIPCC__)
-    // Turing decode (a window's few queries, no block count): the split kernels above; the same ids
-    if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
-        cap >= qsa_selection_width(kTopkMaxCells, s) && topk_split_device() &&
+    // Turing / Ada (sm_89 @ 128K+) decode (a window's few queries, no block count): the split kernels above; identical ids
+    const int64_t split_min = (!old && active_blocks <= 0 && s.idx_block == R &&
+                               cap >= qsa_selection_width(kTopkMaxCells, s))
+                                  ? topk_split_min_blocks()
+                                  : (int64_t) -1;
+    if (split_min > 0 && max_blocks >= split_min &&
         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (split): %s\n", cudaGetErrorString(e)); std::exit(1); }

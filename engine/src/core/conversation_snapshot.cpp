@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -332,6 +334,292 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
     }).release();
     conversation_detail::copy_host_spans(pool, spans);
 }
+
+// ---- STRATA_SELECTIVE_RESTORE=1: 0-ULP bit-exact shared-prefix skip on host KV restore ----
+bool selective_restore_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SELECTIVE_RESTORE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool restore_host_memcpy_on(const QsaState& st) {
+    if (park_host_memcpy_on(st)) return true;
+    if (!selective_restore_on()) return false;
+    if (!st.kv_mode || !st.host_cpu_base || st.host_device_base != st.host_cpu_base || st.host_cells <= 0)
+        return false;
+    static const bool disabled = [] {
+        const char* flag = std::getenv("STRATA_PARK_HOST_MEMCPY");
+        return flag != nullptr && std::strcmp(flag, "0") == 0;
+    }();
+    return !disabled;
+}
+
+struct HostCompareSpan {
+    const uint8_t* a;
+    const uint8_t* b;
+    size_t n;
+};
+
+class HostComparePool {
+public:
+    template <class Launch>
+    static std::unique_ptr<HostComparePool> create(int total_threads, Launch launch) noexcept {
+        try {
+            auto pool = std::make_unique<HostComparePool>();
+            const int n = std::max(0, total_threads - 1);
+            pool->workers_.reserve((size_t) n);
+            for (int i = 0; i < n; ++i)
+                pool->workers_.push_back(launch([p = pool.get()] { p->worker(); }));
+            return pool;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    bool equal(const std::vector<HostCompareSpan>& tasks) {
+        if (tasks.empty()) return true;
+        if (workers_.empty() || tasks.size() <= 1) {
+            for (const auto& t : tasks) {
+                if (t.n > 0 && std::memcmp(t.a, t.b, t.n) != 0) return false;
+                core::progress_beat();
+            }
+            return true;
+        }
+        std::lock_guard<std::mutex> run_lk(run_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_tasks_ = &tasks;
+            next_idx_.store(0, std::memory_order_relaxed);
+            mismatch_.store(false, std::memory_order_relaxed);
+            remaining_.store((int) workers_.size(), std::memory_order_release);
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        drain(tasks);
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] { return remaining_.load(std::memory_order_acquire) == 0; });
+        cur_tasks_ = nullptr;
+        return !mismatch_.load(std::memory_order_acquire);
+    }
+private:
+    void worker() {
+        uint64_t seen = 0;
+        for (;;) {
+            const std::vector<HostCompareSpan>* tasks = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [&] { return gen_ != seen; });
+                seen = gen_;
+                tasks = cur_tasks_;
+            }
+            if (tasks != nullptr) drain(*tasks);
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(mu_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+    void drain(const std::vector<HostCompareSpan>& tasks) {
+        const size_t total = tasks.size();
+        for (;;) {
+            if (mismatch_.load(std::memory_order_relaxed)) return;
+            const size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total) return;
+            const HostCompareSpan& t = tasks[idx];
+            if (t.n > 0 && std::memcmp(t.a, t.b, t.n) != 0) {
+                mismatch_.store(true, std::memory_order_release);
+                return;
+            }
+            core::progress_beat();
+        }
+    }
+    std::mutex run_mu_, mu_;
+    std::condition_variable cv_start_, cv_done_;
+    uint64_t gen_ = 0;
+    const std::vector<HostCompareSpan>* cur_tasks_ = nullptr;
+    std::atomic<size_t> next_idx_{0};
+    std::atomic<int> remaining_{0};
+    std::atomic<bool> mismatch_{false};
+    std::vector<std::thread> workers_;
+};
+
+bool parallel_host_memcmp(const std::vector<HostCompareSpan>& spans) {
+    if (spans.empty()) return true;
+    static auto* const pool = HostComparePool::create(park_copy_threads(), [](auto work) {
+        return std::thread([work] {
+            conversation_detail::background_thread_placement();
+            work();
+        });
+    }).release();
+    constexpr size_t kChunk = (size_t) 4 << 20;
+    std::vector<HostCompareSpan> chunks;
+    if (pool) chunks.reserve(spans.size() * 2);
+    for (const auto& s : spans) {
+        if (s.n == 0) continue;
+        for (size_t off = 0; off < s.n;) {
+            const size_t piece = std::min(kChunk, s.n - off);
+            if (pool) chunks.push_back({s.a + off, s.b + off, piece});
+            else if (std::memcmp(s.a + off, s.b + off, piece) != 0) return false;
+            off += piece;
+        }
+    }
+    return pool ? pool->equal(chunks) : true;
+}
+
+struct LiveHostLayerRecord {
+    const void* host_cpu_base = nullptr;
+    const void* part0 = nullptr;
+    int format = 0;
+    int64_t heads = 0, head_dim = 0, page_size = 0, cells = 0;
+    std::array<std::vector<std::pair<const void*, size_t>>, 4> seg_sig;
+};
+
+struct LiveHostPrefixTracker {
+    std::mutex mu;
+    std::vector<LiveHostLayerRecord> records;
+
+    static std::array<std::vector<std::pair<const void*, size_t>>, 4> snapshot_sig(
+            const std::array<const ConversationBuffer*, 5>& src) {
+        std::array<std::vector<std::pair<const void*, size_t>>, 4> sig;
+        for (size_t i = 0; i < 4; ++i) {
+            src[i]->visit_segment_slices([&](const void* ptr, size_t len) {
+                sig[i].push_back({ptr, len});
+            });
+        }
+        return sig;
+    }
+
+    void record(const QsaState& st, const std::array<void*, 5>& dst, const ConversationKv& img, int64_t cells) {
+        if (!st.kv_mode || !st.host_cpu_base || !dst[0] || cells <= 0) return;
+        const std::array<const ConversationBuffer*, 5> src = {&img.k, &img.v, &img.k_scale, &img.v_scale, &img.pooled};
+        LiveHostLayerRecord rec;
+        rec.host_cpu_base = st.host_cpu_base;
+        rec.part0 = dst[0];
+        rec.format = img.format;
+        rec.heads = img.heads;
+        rec.head_dim = img.head_dim;
+        rec.page_size = img.page_size;
+        rec.cells = cells;
+        rec.seg_sig = snapshot_sig(src);
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& r : records) {
+            if (r.host_cpu_base == rec.host_cpu_base && r.part0 == rec.part0) { r = std::move(rec); return; }
+        }
+        if (records.size() >= 128) records.erase(records.begin());
+        records.push_back(std::move(rec));
+    }
+
+    void invalidate(const QsaState& st) {
+        if (!st.host_cpu_base) return;
+        std::lock_guard<std::mutex> lk(mu);
+        records.erase(std::remove_if(records.begin(), records.end(), [&](const LiveHostLayerRecord& r) {
+            return r.host_cpu_base == st.host_cpu_base;
+        }), records.end());
+    }
+
+    int64_t cow_hint_cells(const QsaState& st, const std::array<void*, 5>& dst, const ConversationKv& img,
+                           const std::array<size_t, 5>& sizes, int64_t restore_cells) {
+        if (!st.kv_mode || !st.host_cpu_base || !dst[0] || restore_cells <= 0 || img.page_size <= 0) return 0;
+        const std::array<const ConversationBuffer*, 5> src = {&img.k, &img.v, &img.k_scale, &img.v_scale, &img.pooled};
+        const auto cur_sig = snapshot_sig(src);
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& r : records) {
+            if (r.host_cpu_base != st.host_cpu_base || r.part0 != dst[0]) continue;
+            if (r.format != img.format || r.heads != img.heads || r.head_dim != img.head_dim ||
+                r.page_size != img.page_size || r.cells <= 0) return 0;
+            int64_t common = std::min(r.cells, restore_cells);
+            for (size_t i = 0; i < 4; ++i) {
+                if (sizes[i] == 0) continue;
+                const size_t stride = sizes[i] / (size_t) restore_cells;
+                if (stride == 0) continue;
+                size_t shared_bytes = 0;
+                const size_t n = std::min(r.seg_sig[i].size(), cur_sig[i].size());
+                for (size_t s = 0; s < n; ++s) {
+                    if (r.seg_sig[i][s].first != cur_sig[i][s].first) break;
+                    const size_t len_a = r.seg_sig[i][s].second;
+                    const size_t len_b = cur_sig[i][s].second;
+                    shared_bytes += std::min(len_a, len_b);
+                    if (len_a != len_b) break;
+                }
+                common = std::min<int64_t>(common, (int64_t) (shared_bytes / stride));
+            }
+            return (common / img.page_size) * img.page_size;
+        }
+        return 0;
+    }
+};
+
+LiveHostPrefixTracker& live_host_prefix_tracker() {
+    static LiveHostPrefixTracker t;
+    return t;
+}
+
+// Verify exact bit-for-bit equality of `[begin_cells, end_cells)` across parts 0..3 between `st.host` and `image`.
+bool host_range_matches(const std::array<const ConversationBuffer*, 5>& src, const std::array<void*, 5>& dst,
+                        const std::array<size_t, 4>& strides, int64_t begin_cells, int64_t end_cells) {
+    if (end_cells <= begin_cells) return true;
+    std::vector<HostCompareSpan> spans;
+    for (size_t i = 0; i < 4; ++i) {
+        if (strides[i] == 0) continue;
+        const size_t off = (size_t) begin_cells * strides[i];
+        const size_t len = (size_t) (end_cells - begin_cells) * strides[i];
+        if (!dst[i]) return false;
+        if (!src[i]->visit(off, len, [&](const uint8_t* p, size_t n, size_t at) {
+                spans.push_back({static_cast<const uint8_t*>(dst[i]) + at, p, n});
+                return true;
+            })) return false;
+    }
+    return parallel_host_memcmp(spans);
+}
+
+// Compute the exact longest page-aligned prefix `P_aligned` (cells) already present bit-for-bit in `st.host`.
+// 100% 0-ULP: every skipped byte is verified by exact memcmp before skipping its copy.
+int64_t compute_preserved_prefix_cells(const ConversationKv& image, const QsaState& st,
+                                       const std::array<void*, 5>& dst, const std::array<size_t, 5>& sizes,
+                                       int64_t restore_cells) {
+    if (!selective_restore_on() || image.page_size <= 0 || restore_cells < image.page_size) return 0;
+    const int64_t page = image.page_size;
+    std::array<size_t, 4> strides{};
+    const std::array<const ConversationBuffer*, 5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    for (size_t i = 0; i < 4; ++i) {
+        if (sizes[i] == 0) { strides[i] = 0; continue; }
+        if (!dst[i] || sizes[i] % (size_t) restore_cells != 0) return 0;
+        strides[i] = sizes[i] / (size_t) restore_cells;
+    }
+    // O(1) first-page gate (~2 KiB): rejects unrelated conversations or overwritten page 0 in <1 us.
+    if (!host_range_matches(src, dst, strides, 0, page)) return 0;
+
+    const int64_t cap_cells = ((std::min<int64_t>(restore_cells, st.host_cells > 0 ? st.host_cells : st.max_cells)) / page) * page;
+    if (cap_cells < page) return 0;
+
+    // Fast path: verify CoW segment-identity hint in one parallel pass.
+    const int64_t cow_hint = std::min(cap_cells, live_host_prefix_tracker().cow_hint_cells(st, dst, image, sizes, restore_cells));
+    if (cow_hint >= page && host_range_matches(src, dst, strides, 0, cow_hint)) {
+        return cow_hint;
+    }
+
+    // General path (non-CoW SSD restore or partial mid-prefix overwrite): coarse block scan + page binary search.
+    const int64_t kBlock = std::max<int64_t>(page, (4096 / page) * page);
+    int64_t good = page;
+    int64_t limit = cow_hint >= page ? cow_hint : cap_cells;
+    while (good < limit) {
+        const int64_t next = std::min(limit, good + kBlock);
+        if (host_range_matches(src, dst, strides, good, next)) {
+            good = next;
+        } else {
+            // Refine exact page boundary inside [good, next).
+            int64_t lo = good / page, hi = next / page;
+            while (lo + 1 < hi) {
+                const int64_t mid = lo + (hi - lo) / 2;
+                if (host_range_matches(src, dst, strides, lo * page, mid * page)) lo = mid;
+                else hi = mid;
+            }
+            return lo * page;
+        }
+    }
+    return good;
+}
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -491,6 +779,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (trace)
             kv_save_trace().copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
     }
+    if (fast_host && selective_restore_on())
+        live_host_prefix_tracker().record(st, src, image, l.cells);
     return true;
 }
 
@@ -518,8 +808,17 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
-bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
+bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                       int64_t preserved_cells = 0) {
+    if (st.kv_mode == 1) {
+        if (preserved_cells > 0) {
+            const auto shapes = strata::kernels::qsa_real_shapes();
+            const int32_t from_block = (int32_t) (preserved_cells / shapes.page_size);
+            strata::kernels::kv_stream_invalidate_from(st.map, from_block, nullptr);
+        } else {
+            strata::kernels::kv_stream_reset(st.map, nullptr);
+        }
+    }
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
@@ -618,10 +917,14 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     if (!copy_residency(from, to, g, queued, resident, error)) return false;
     if (resident) {
         const auto status = cudaGetLastError();
-        if (status == cudaSuccess) return true;
+        if (status == cudaSuccess) {
+            live_host_prefix_tracker().invalidate(to);
+            return true;
+        }
         error = std::string("conversation snapshot residency copy: ") + cudaGetErrorString(status);
         return false;
     }
+    live_host_prefix_tracker().invalidate(to);
     return refresh_residency(to, g, upto, error);
 }
 
@@ -640,13 +943,17 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        live_host_prefix_tracker().invalidate(st);
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on(st)) {
+    if (restore_host_memcpy_on(st)) {
+        const int64_t preserved_cells = compute_preserved_prefix_cells(image, st, dst, sizes, image.cells);
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+            const size_t skip = (preserved_cells > 0 && image.cells > 0)
+                ? (src[i]->size() / (size_t) image.cells) * (size_t) preserved_cells : 0;
+            if (src[i]->size() > skip && !src[i]->visit(skip, src[i]->size() - skip, [&](const uint8_t* p, size_t n, size_t at) {
                     host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
                     return true;
                 })) return false;
@@ -655,12 +962,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
-        return refresh_residency(st, g, upto, error);
+        if (selective_restore_on()) live_host_prefix_tracker().record(st, dst, image, image.cells);
+        return refresh_residency(st, g, upto, error, preserved_cells);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    live_host_prefix_tracker().invalidate(st);
     return refresh_residency(st, g, upto, error);
 }
 
@@ -686,13 +995,17 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        live_host_prefix_tracker().invalidate(st);
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on(st)) {
+    if (restore_host_memcpy_on(st)) {
+        const int64_t preserved_cells = compute_preserved_prefix_cells(image, st, dst, sizes, l.cells);
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+            const size_t skip = (preserved_cells > 0 && l.cells > 0)
+                ? (sizes[i] / (size_t) l.cells) * (size_t) preserved_cells : 0;
+            if (sizes[i] > skip && !src[i]->visit(skip, sizes[i] - skip, [&](const uint8_t* p, size_t n, size_t at) {
                     host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
                     return true;
                 })) return false;
@@ -701,12 +1014,14 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
-        return refresh_residency(st, g, upto, error);
+        if (selective_restore_on()) live_host_prefix_tracker().record(st, dst, image, l.cells);
+        return refresh_residency(st, g, upto, error, preserved_cells);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    live_host_prefix_tracker().invalidate(st);
     return refresh_residency(st, g, upto, error);
 }
 
@@ -938,6 +1253,7 @@ bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeomet
     // The device index is not a CPU mapping. Restore it using the existing
     // transfer path, then invalidate streaming slots or refill the draft ring.
     for (auto& layer : plan.layers) {
+        live_host_prefix_tracker().invalidate(*layer.state);
         void* target = pools(*layer.state)[4];
         if (!layer.image->pooled.visit(0, layer.incoming_bytes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(target ? static_cast<uint8_t*>(target) + at : nullptr, p, n, error);

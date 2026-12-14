@@ -263,7 +263,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
-        if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
+#if !defined(STRATA_GPU_METAL)
+        const bool defer_inplace_q8 = (type_ == 8) && (std::getenv("STRATA_Q8_SM60") == nullptr) &&
+                                      strata::kernels::vhead_bitplane_inplace_enabled();
+#else
+        const bool defer_inplace_q8 = false;
+#endif
+        if (host_ == nullptr && !defer_inplace_q8 && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
             strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
             size_t free_b = 0, total_b = 0;
@@ -295,9 +301,51 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
     }
 }
 
+bool NativeHead::is_bitplane_inplace() const {
+#if !defined(STRATA_GPU_METAL)
+    return bitplane_ != nullptr && strata::kernels::vhead_bitplane_is_inplace(bitplane_);
+#else
+    return false;
+#endif
+}
+
+bool NativeHead::mtp_has_draft_vocab(const std::string& mtp_dir, const std::string& mtp_draft_vocab) {
+    if (mtp_dir.empty()) return true;
+    const char* fh = std::getenv("STRATA_MTP_FULL_HEAD");
+    if (fh != nullptr && fh[0] == '1') return false;
+    const std::string path = mtp_draft_vocab.empty() ? (mtp_dir + "/draft_vocab.bin") : mtp_draft_vocab;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fclose(f);
+    return sz >= 4 && (sz % 4) == 0;
+}
+
+bool NativeHead::enable_bitplane_inplace() {
+#if defined(__HIPCC__) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    if (!loaded() || on_host() || is_split() || type_ != 8 || n_in_ <= 0 || n_out_ <= 0 ||
+        (n_in_ & 255) != 0 || (n_out_ & 15) != 0 || std::getenv("STRATA_Q8_SM60") != nullptr)
+        return false;
+    if (bitplane_ != nullptr) return strata::kernels::vhead_bitplane_is_inplace(bitplane_);
+    if (!strata::kernels::vhead_bitplane_inplace_enabled()) return false;
+    ScopedDev on0(device_);
+    bitplane_ = strata::kernels::vhead_bitplane_create_inplace(type_, weights_, n_in_, n_out_);
+    if (bitplane_ != nullptr) {
+        std::fprintf(stderr,
+                     "strata: in-place exact bit-plane LM head enabled (Q8_0, +%.2f MiB extra VRAM, 0 B extra weights; "
+                     "STRATA_VHEAD_INPLACE=0 disables)\n",
+                     (double) strata::kernels::vhead_bitplane_bytes(bitplane_) / (1024.0 * 1024.0));
+        return true;
+    }
+    return false;
+#endif
+}
+
 bool NativeHead::to_host(std::string& err) {
     if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked/split stays in VRAM)
-    if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
     void* dp = nullptr;
@@ -306,12 +354,25 @@ bool NativeHead::to_host(std::string& err) {
         err = "native head: no pinned host memory for the head";
         return false;
     }
-    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || cudaMemcpy(hp, weights_, bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    bool copied = false;
+    if (cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+#if !defined(STRATA_GPU_METAL)
+        if (is_bitplane_inplace()) {
+            ScopedDev on0(device_);
+            copied = strata::kernels::vhead_bitplane_unpack_to_host(bitplane_, hp, (size_t) bytes_);
+        } else
+#endif
+        {
+            copied = cudaMemcpy(hp, weights_, bytes_, cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
+    }
+    if (!copied) {
         (void) cudaGetLastError();
         cudaFreeHost(hp);
         err = "native head: the head could not be moved to host memory";
         return false;
     }
+    if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     cudaFree(weights_);
     weights_ = dp;
     host_ = hp;
@@ -345,6 +406,15 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "native head wait ev_done");
             return true;
         }
+#if !defined(STRATA_GPU_METAL)
+        if (is_bitplane_inplace()) {
+            strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+            if (!strata::kernels::vhead_bitplane_full_logits(bitplane_, scratch_, 1, logits, stream)) {
+                err = "native head launch: vhead_bitplane_full_logits failed";
+                return false;
+            }
+        } else
+#endif
         if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {

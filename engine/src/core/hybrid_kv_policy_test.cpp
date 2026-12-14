@@ -101,6 +101,18 @@ void test_env_parser() {
     CHECK(hybrid_parse_max_vram_cells("200000", k1M) == 196608);
     CHECK(hybrid_parse_max_vram_cells("524288", k1M) == 262144);
     CHECK(hybrid_parse_max_vram_cells("131072", 65536) == 65536);
+
+    // STRATA_HYBRID_TRIM_DEBOUNCE parser
+    CHECK(hybrid_parse_trim_debounce(nullptr) == 2);
+    CHECK(hybrid_parse_trim_debounce("") == 2);
+    CHECK(hybrid_parse_trim_debounce("abc") == 2);
+    CHECK(hybrid_parse_trim_debounce("-1") == 2);
+    CHECK(hybrid_parse_trim_debounce("2x") == 2);
+    CHECK(hybrid_parse_trim_debounce("0") == 0);
+    CHECK(hybrid_parse_trim_debounce("1") == 1);
+    CHECK(hybrid_parse_trim_debounce("2") == 2);
+    CHECK(hybrid_parse_trim_debounce("5") == 5);
+    CHECK(hybrid_parse_trim_debounce("99999") == 1000);
 }
 
 void test_default_128k_ladder_and_ensure() {
@@ -402,6 +414,160 @@ void test_vmm_chunk_conservation_simulation(int64_t max_vram_cells) {
     }
 }
 
+void test_debounced_trim_policy() {
+    auto actions_equal = [](const HybridKvAction& a, const HybridKvAction& b) {
+        return a.target.tier == b.target.tier &&
+               a.target.meta_tier_cells == b.target.meta_tier_cells &&
+               a.target.meta_cells == b.target.meta_cells &&
+               a.target.vram_cells == b.target.vram_cells &&
+               a.target.vram_slots == b.target.vram_slots &&
+               a.grow_meta == b.grow_meta &&
+               a.shrink_meta == b.shrink_meta &&
+               a.grow_vram == b.grow_vram &&
+               a.shrink_vram == b.shrink_vram &&
+               a.preserve_resident_on_vram_shrink == b.preserve_resident_on_vram_shrink &&
+               a.net_reclaim_bytes == b.net_reclaim_bytes;
+    };
+
+    // Case 1: 70K parked + alternating 1K short probes = 0 trims with default debounce=2.
+    {
+        HybridKvConfig cfg{};
+        CHECK(cfg.trim_debounce_turns == 2);
+        CHECK(cfg.trim_hold_min_tokens == 32768);
+        CHECK(cfg.trim_debounce_max_tier == 4);
+        HybridKvPolicy pol(cfg);
+
+        int streak = 0;
+        int trims = 0;
+        const int64_t cur_meta = 131071;   // Tier 3 (128K)
+        const int64_t cur_slots = 32768;   // 128K VRAM window
+        for (int r = 0; r < 6; ++r) {
+            const HybridKvAction probe = pol.plan_trim_debounced(cur_meta, cur_slots, 1000, 70000, streak, true);
+            CHECK(!probe.shrink_meta && !probe.shrink_vram && !probe.grow_vram && probe.net_reclaim_bytes == 0);
+            CHECK(probe.target.tier == 3 && probe.target.meta_cells == cur_meta && probe.target.vram_slots == cur_slots);
+            CHECK(streak == 1);
+            if (probe.shrink_meta || probe.shrink_vram) ++trims;
+
+            // Resuming the 70K agent (tier 3 >= cur_tier 3) resets short_streak to 0.
+            const HybridKvAction agent = pol.plan_trim_debounced(cur_meta, cur_slots, 70125, 70000, streak, false);
+            CHECK(!agent.shrink_meta && !agent.shrink_vram && !agent.grow_vram && agent.net_reclaim_bytes == 0);
+            CHECK(streak == 0);
+        }
+        CHECK(trims == 0);
+
+        // Parked session below trim_hold_min_tokens (20K < 32K) MUST NOT debounce: trims immediately on Turn 1.
+        streak = 0;
+        const HybridKvAction no_hold = pol.plan_trim_debounced(cur_meta, cur_slots, 1000, 20000, streak, true);
+        CHECK(no_hold.shrink_meta && no_hold.shrink_vram && !no_hold.grow_vram);
+        CHECK(no_hold.target.tier == 0 && no_hold.target.meta_cells == 16383 && no_hold.target.vram_slots == 4096);
+        CHECK(streak == 0);
+    }
+
+    // Case 2: 70K parked + 2 consecutive 1K probes = holds Turn 1, trims cleanly on Turn 2.
+    {
+        HybridKvPolicy pol(HybridKvConfig{});
+        int streak = 0;
+        const HybridKvAction t1 = pol.plan_trim_debounced(131071, 32768, 1000, 70000, streak, true);
+        CHECK(!t1.shrink_meta && !t1.shrink_vram && !t1.grow_vram && streak == 1);
+
+        const HybridKvAction t2 = pol.plan_trim_debounced(131071, 32768, 1000, 70000, streak, true);
+        CHECK(t2.shrink_meta && t2.shrink_vram && !t2.grow_vram && !t2.preserve_resident_on_vram_shrink);
+        CHECK(t2.target.tier == 0 && t2.target.meta_cells == 16383 && t2.target.vram_slots == 4096);
+        CHECK(t2.net_reclaim_bytes == (int64_t) (1288ull * kMiB));
+        CHECK(streak == 0);
+
+        // Verify set_trim_debounce_turns(3) holds 2 turns and trims on the 3rd.
+        pol.set_trim_debounce_turns(3);
+        streak = 0;
+        CHECK(!pol.plan_trim_debounced(131071, 32768, 1000, 70000, streak, true).shrink_meta && streak == 1);
+        CHECK(!pol.plan_trim_debounced(131071, 32768, 1000, 70000, streak, true).shrink_meta && streak == 2);
+        const HybridKvAction t3 = pol.plan_trim_debounced(131071, 32768, 1000, 70000, streak, true);
+        CHECK(t3.shrink_meta && t3.shrink_vram && t3.target.tier == 0 && streak == 0);
+    }
+
+    // Case 3: 1M -> 8K (and 512K -> 8K) ALWAYS trims immediately on Turn 1 even with 70K or 512K parked!
+    {
+        HybridKvPolicy pol(HybridKvConfig{});
+        for (const int64_t parked : {int64_t(0), int64_t(70000), int64_t(520000)}) {
+            int streak = 1;   // even with pre-existing streak, tiers 5..6 bypass debounce and reset streak
+            const HybridKvAction a1m = pol.plan_trim_debounced(1048575, 8192, 8000, parked, streak, true);
+            CHECK(a1m.shrink_meta && a1m.shrink_vram && !a1m.grow_vram && !a1m.preserve_resident_on_vram_shrink);
+            CHECK(a1m.target.tier == 0 && a1m.target.meta_cells == 16383 && a1m.target.vram_slots == 4096);
+            CHECK(a1m.net_reclaim_bytes == (int64_t) (1672ull * kMiB));
+            CHECK(streak == 0);
+
+            streak = 0;
+            const HybridKvAction a512 = pol.plan_trim_debounced(524287, 16384, 8000, parked, streak, true);
+            CHECK(a512.shrink_meta && a512.shrink_vram && !a512.grow_vram);
+            CHECK(a512.target.tier == 0 && a512.target.meta_cells == 16383 && a512.target.vram_slots == 4096);
+            CHECK(a512.net_reclaim_bytes == (int64_t) (1224ull * kMiB));
+            CHECK(streak == 0);
+        }
+    }
+
+    // Case 4: debounce=0 (STRATA_HYBRID_TRIM_DEBOUNCE=0) matches legacy v8 plan_trim bit-for-bit.
+    {
+        HybridKvConfig cfg{};
+        cfg.trim_debounce_turns = 0;
+        HybridKvPolicy pol(cfg);
+        const std::pair<int64_t, int64_t> states[] = {
+            {32767, 8192}, {65535, 16384}, {131071, 32768}, {262143, 32768}, {524287, 16384}, {1048575, 8192}
+        };
+        const int64_t reqs[] = {1000, 12000, 26624, 70000, 126976, 249856};
+        const int64_t holds[] = {0, 20000, 70000, 240000};
+        for (const auto& [cm, cs] : states) {
+            for (const int64_t req : reqs) {
+                for (const int64_t hold : holds) {
+                    for (const bool reset : {true, false}) {
+                        int streak = 1;
+                        const HybridKvAction legacy = pol.plan_trim(cm, cs, req, reset);
+                        const HybridKvAction deb = pol.plan_trim_debounced(cm, cs, req, hold, streak, reset);
+                        CHECK(actions_equal(legacy, deb));
+                        CHECK(streak == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 5: 256K -> 1K with 70K parked trims down to 128K (not 16K) in 256K window mode, and respects
+    // hysteresis in default 128K window mode (50K parked trims to 64K; 70K parked holds Turn 1 -> trims to 16K Turn 2).
+    {
+        HybridKvConfig cfg256{};
+        cfg256.max_vram_cells = 262144;
+        HybridKvPolicy pol256(cfg256);
+        int streak = 0;
+        const HybridKvAction t1 = pol256.plan_trim_debounced(262143, 65536, 1000, 70000, streak, true);
+        CHECK(t1.shrink_meta && t1.shrink_vram && !t1.grow_vram);
+        CHECK(t1.target.tier == 3 && t1.target.meta_cells == 131071 && t1.target.vram_slots == 32768);
+        CHECK(t1.net_reclaim_bytes == (int64_t) (1472ull * kMiB));
+        CHECK(streak == 1);
+
+        // Second consecutive 1K probe after stepping down to 128K completes trim to 16K.
+        const HybridKvAction t2 = pol256.plan_trim_debounced(t1.target.meta_cells, t1.target.vram_slots, 1000, 70000, streak, true);
+        CHECK(t2.shrink_meta && t2.shrink_vram && t2.target.tier == 0);
+        CHECK(t2.target.meta_cells == 16383 && t2.target.vram_slots == 4096);
+        CHECK(streak == 0);
+
+        // Default 128K window mode: 256K -> 1K with 50K parked trims down to 64K (not 16K) on Turn 1.
+        HybridKvPolicy pol128(HybridKvConfig{});
+        streak = 0;
+        const HybridKvAction d1 = pol128.plan_trim_debounced(262143, 32768, 1000, 50000, streak, true);
+        CHECK(d1.shrink_meta && d1.shrink_vram && d1.target.tier == 2);
+        CHECK(d1.target.meta_cells == 65535 && d1.target.vram_slots == 16384);
+        CHECK(d1.net_reclaim_bytes == (int64_t) (928ull * kMiB));
+        CHECK(streak == 1);
+
+        // Default 128K window mode: 256K -> 1K with 70K parked holds Turn 1 (192 MiB < 256 MiB hysteresis),
+        // then trims to 16K on Turn 2.
+        streak = 0;
+        const HybridKvAction h1 = pol128.plan_trim_debounced(262143, 32768, 1000, 70000, streak, true);
+        CHECK(!h1.shrink_meta && !h1.shrink_vram && streak == 1);
+        const HybridKvAction h2 = pol128.plan_trim_debounced(262143, 32768, 1000, 70000, streak, true);
+        CHECK(h2.shrink_meta && h2.shrink_vram && h2.target.tier == 0 && h2.target.meta_cells == 16383 && streak == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -413,11 +579,12 @@ int main() {
     test_vmm_chunk_conservation_simulation(131072);   // Default Milestone B (128K)
     test_vmm_chunk_conservation_simulation(262144);   // Optional A/B (256K)
     test_vmm_chunk_conservation_simulation(32768);    // Milestone A smoke (fixed 32K)
+    test_debounced_trim_policy();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "hybrid_kv_policy_test: %d FAILURES\n", g_failures);
         return 1;
     }
-    std::printf("hybrid_kv_policy_test: ALL CHECKS PASSED (alignment, parser, 128K/256K/32K ladders, hysteresis, 3x VmmChunk conservation)\n");
+    std::printf("hybrid_kv_policy_test: ALL CHECKS PASSED (alignment, parser, 128K/256K/32K ladders, hysteresis, debounced trim, 3x VmmChunk conservation)\n");
     return 0;
 }

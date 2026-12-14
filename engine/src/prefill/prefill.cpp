@@ -1633,6 +1633,7 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
+    bool idle = false;   // true iff m.cs, m.copy, and m.kv_copy have all been synchronized since last Prefill launch
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
@@ -1876,6 +1877,27 @@ int64_t kv_resolve_pages(size_t T, const strata::kernels::QsaShapes& s) {
 int64_t kv_live_slots(const core::QsaState& st) {
     return st.active_slots > 0 ? st.active_slots : st.n_slots;
 }
+bool kv_full_resolve_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PF_FULL_RESOLVE");
+        return e ? std::atoi(e) != 0 : true;
+    }();
+    return v;
+}
+bool kv_dma_async_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PF_KV_DMA_ASYNC");
+        return e ? std::atoi(e) != 0 : true;
+    }();
+    return v;
+}
+bool relayout_skip_idle_sync_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PF_RELAYOUT_SKIP_SYNC");
+        return e ? std::atoi(e) != 0 : true;
+    }();
+    return v;
+}
 int64_t kv_resolve_batch(int64_t n_slots, int64_t cap, int64_t page_size) {
     // resolve_kernel uses RT = 1024 threads (kv_stream.cu) and each query touches at most (cap / page_size + 2)
     // distinct pages (kv_stream.hpp): bounding batch size by (n_slots - 2) / per_q guarantees zero cache overflow.
@@ -1883,6 +1905,28 @@ int64_t kv_resolve_batch(int64_t n_slots, int64_t cap, int64_t page_size) {
     const int64_t per_q = cap / page_size + 2;
     if (per_q <= 0 || n_slots <= per_q + 2) return 0;
     return (n_slots - 2) / per_q;
+}
+int64_t kv_resolve_batch_for(const core::QsaState& st, int64_t p0, int64_t T, int64_t cap, int64_t page_size,
+                             bool* full_out = nullptr) {
+    const int64_t live_raw = kv_live_slots(st);
+    const int64_t live_slots = st.map.n_slots > 0 ? std::min<int64_t>(live_raw, st.map.n_slots) : live_raw;
+    const int64_t legacy = kv_resolve_batch(live_slots, cap, page_size);
+    if (full_out) *full_out = false;
+    if (!kv_full_resolve_enabled() || legacy < 1 || T <= 0 || page_size <= 0 || live_slots < 1024) return legacy;
+    // Full-coverage bypass (P1-2A): every cell selected by queries in [p0, p0 + T) lies in pages [0, total_pages).
+    // When total_pages <= live_slots, all T queries fit simultaneously in VRAM with zero eviction/overflow, and
+    // kv_stream_resolve's miss_block/miss_slot arrays (sized m.n_slots >= live_slots) cannot overflow.
+    // Note: m.sel_scores is sized [m.sel_batch, m.max_blocks] and is only indexed by the selection loop earlier;
+    // the resolve + attention loop only indexes T-sized m.sel_ids / m.steps_dev / m.q / m.Qf / m.attn / m.attn_h.
+    // Cap at kMaxSafeResolveNq (65535) to stay within single-grid prompt_attn launch width.
+    constexpr int64_t kMaxSafeResolveNq = 65535;
+    const int64_t total_pages = (p0 + T + page_size - 1) / page_size;
+    if (total_pages > 0 && total_pages <= live_slots &&
+        (st.map.n_blocks <= 0 || total_pages <= st.map.n_blocks)) {
+        if (full_out) *full_out = true;
+        return std::min<int64_t>(T, kMaxSafeResolveNq);
+    }
+    return legacy;
 }
 bool kv_resolve_layout(size_t T, const core::QsaState& q0, const strata::kernels::QsaShapes& s, int64_t cap) {
     return kv_resolve_enabled() && !stage_own() && q0.kv_mode == 1 && !q0.kv_q4 && !q0.kv_hybrid &&
@@ -3303,10 +3347,13 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
-        err = "prefill: relayout: the stream failed";
-        return false;
+    if (!m.idle || !relayout_skip_idle_sync_enabled()) {
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
+            (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+            err = "prefill: relayout: the stream failed";
+            return false;
+        }
+        m.idle = true;
     }
     bool ok = true;
     Alloc o;
@@ -3357,6 +3404,7 @@ bool Prefill::idle(std::string& err) {
         err = "prefill: the prompt path's streams failed";
         return false;
     }
+    m.idle = true;
     return true;
 }
 
@@ -3454,6 +3502,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     if (!mtp.idle(err)) return false;   // the drafter's own stream (its graph uploads) before this writes its K/V
     const double ms_idle = ms_since(ti0);
     const auto tl0 = Clock::now();
+    const bool was_idle = m.idle;
+    m.idle = false;
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     std::vector<int32_t> tk((size_t) B);
     if (q8) {
@@ -3534,6 +3584,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (was_idle) m.idle = true;
     mtp.ms_prefill += ms_since(t0);
     if (timing)
         std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
@@ -4626,6 +4677,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
+    const bool was_idle = m.idle;
+    m.idle = false;
     const core::OnDevice on_device(m.device);
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
@@ -4681,11 +4734,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     // An early return must drain DMA before the caller refills the borrowed expert slots.
     struct KvDrain {
-        cudaStream_t stream;
+        cudaStream_t stream = nullptr;
         ~KvDrain() { if (stream) cudaStreamSynchronize(stream); }
     } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
     KvDrain ple_drain{m.ple_copy};   // STRATA_PLE_COPY_STREAM: no upload left in flight from a buffer the next run refills
     int64_t kv_prefetches = 0;
+    bool kv_dma_used = false;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -5061,6 +5115,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
+        bool kv_dma_pending = false;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
 #ifdef STRATA_WITH_LOOP
             if (!kv_prefetch || p0 <= 0 || loop_on) return true;
@@ -5991,6 +6046,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
                         if (use_kv_resolve) {
+                            if (kv_dma_pending) {
+                                if (cudaStreamWaitEvent(m.cs, m.kv_ready, 0) != cudaSuccess) {
+                                    err = "prefill: waiting for async KV host DMA";
+                                    return false;
+                                }
+                                kv_dma_pending = false;
+                            }
                             const int64_t b0 = p0 / s.page_size;
                             const int64_t b1 = (p0 + T + s.page_size - 1) / s.page_size;
                             const int64_t nb_pages = b1 - b0;
@@ -6010,9 +6072,37 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size,
                                           st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
                                           st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, nullptr, &m.stage, b0);
-                                if (!kv_stage_copy_pages(m.stage, 0, st.host, b0, core::qsa_kv_format(st), nb_pages, s,
-                                                         true, m.cs, err))
+                                // Overlap D2H host update on m.kv_copy behind Q/idx norm+RoPE + indexer append + select
+                                // on m.cs; m.cs waits on m.kv_ready strictly before kv_stream_resolve reads st.host.
+                                const bool overlap_dma = !kv_prefetch && !step_sync && kv_dma_async_enabled();
+                                if (overlap_dma &&
+                                    ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+                                     (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
+                                     (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess))) {
+                                    err = "prefill: KV async DMA stream/events";
                                     return false;
+                                }
+                                if (overlap_dma) {
+                                    if (cudaEventRecord(m.kv_released, m.cs) != cudaSuccess ||
+                                        cudaStreamWaitEvent(m.kv_copy, m.kv_released, 0) != cudaSuccess) {
+                                        err = "prefill: ordering async KV host DMA";
+                                        return false;
+                                    }
+                                    if (!kv_stage_copy_pages(m.stage, 0, st.host, b0, core::qsa_kv_format(st), nb_pages, s,
+                                                             true, m.kv_copy, err))
+                                        return false;
+                                    if (cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
+                                        err = "prefill: recording async KV host DMA completion";
+                                        return false;
+                                    }
+                                    kv_dma_pending = true;
+                                    kv_dma_used = true;
+                                    kv_drain.stream = m.kv_copy;
+                                } else {
+                                    if (!kv_stage_copy_pages(m.stage, 0, st.host, b0, core::qsa_kv_format(st), nb_pages, s,
+                                                             true, m.cs, err))
+                                        return false;
+                                }
                             } else {
                                 kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size,
                                           st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
@@ -6071,6 +6161,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
                     // consumer left, so the layer ends here.
                     if (kva_state_only) {
+                        if (kv_dma_pending) {
+                            if (cudaStreamWaitEvent(m.cs, m.kv_ready, 0) != cudaSuccess) {
+                                err = "prefill: waiting for async KV host DMA";
+                                return false;
+                            }
+                            kv_dma_pending = false;
+                        }
                         ++qsa_index;
                         if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                         // no expert is consumed here: release the stream entries so the issuer cannot stall
@@ -6271,17 +6368,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     bool gated = false;
                     if (use_kv_resolve) {
                         const strata::kernels::QsaAttnPools pools = core::qsa_attn_pools(st);
-                        const int64_t res_batch = kv_resolve_batch(kv_live_slots(st), m.cap, s.page_size);
+                        bool full_resolve = false;
+                        const int64_t res_batch = kv_resolve_batch_for(st, p0, T, m.cap, s.page_size, &full_resolve);
                         const int64_t attn_h_ld = ld_a > 0 ? ld_a : ZV;
                         {
                             static bool told_resolve = false;
                             if (!told_resolve) {
                                 told_resolve = true;
                                 std::fprintf(stderr,
-                                             "strata prefill: incremental KV resolve on (batch %lld queries, %s stage %lld pages, sel_batch %lld; STRATA_PF_KV_RESOLVE=0 disables)\n",
-                                             (long long) res_batch, m.kv_resolve_stage ? "compact" : "full",
+                                             "strata prefill: incremental KV resolve on (batch %lld queries%s, %s stage %lld pages, sel_batch %lld; STRATA_PF_KV_RESOLVE=0 / STRATA_PF_FULL_RESOLVE=0 disables)\n",
+                                             (long long) res_batch, full_resolve ? " [full-coverage]" : "",
+                                             m.kv_resolve_stage ? "compact" : "full",
                                              (long long) m.stage_pages, (long long) m.sel_batch);
                             }
+                        }
+                        if (kv_dma_pending) {
+                            if (cudaStreamWaitEvent(m.cs, m.kv_ready, 0) != cudaSuccess) {
+                                err = "prefill: waiting for async KV host DMA";
+                                return false;
+                            }
+                            kv_dma_pending = false;
                         }
                         bool any_gated = false;
                         for (int64_t t0 = 0; t0 < T; t0 += res_batch) {
@@ -9256,20 +9362,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
-    if (kv_prefetch) {
+    if (kv_prefetch || kv_dma_used || (!was_idle && m.kv_copy != nullptr)) {
         if (const cudaError_t cst = cudaStreamSynchronize(m.kv_copy); cst != cudaSuccess) {
-            err = std::string("prefill: KV prefetch stream: ") + cudaGetErrorString(cst);
+            err = std::string("prefill: KV copy stream: ") + cudaGetErrorString(cst);
             return false;
         }
-        std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
-                     (long long) kv_prefetches);
+        kv_drain.stream = nullptr;
+        if (kv_prefetch)
+            std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
+                         (long long) kv_prefetches);
     }
+    bool streams_idle = true;
     stats_.ms_total += ms_since(t_start);
 #if !defined(STRATA_GPU_METAL)
     if (strata::kernels::qsa_two_pass_on()) {   // STRATA_SELECT_TWO_PASS: what the two-pass scorer did in this prompt
         namespace tp = strata::kernels::two_pass;
         unsigned long long c[tp::kStatCount] = {};
-        if (strata::kernels::qsa_two_pass_stats(c, true, m.cs) && c[tp::kStCalls] > 0) {
+        const bool tp_stats_ok = strata::kernels::qsa_two_pass_stats(c, true, m.cs);
+        if (!tp_stats_ok) streams_idle = false;
+        if (tp_stats_ok && c[tp::kStCalls] > 0) {
             const unsigned long long sparse = c[tp::kStQueries], kept = sparse - c[tp::kStFull];
             std::fprintf(stderr, "strata prefill: two-pass QSA select: %llu calls, %llu queries (%llu blocks) in single-pass TF32, "
                                  "%llu blocks again in 3xTF32 (%.1f per query, max %llu), %llu queries flagged (%llu "
@@ -9382,6 +9493,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
     }
+    m.idle = streams_idle;
     return true;
 }
 
@@ -9767,6 +9879,8 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
     Impl& m = *impl_;
+    const bool was_idle = m.idle;
+    m.idle = false;
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     // the session of segment i on THIS stage: the segment's own (stage depth `depth`), else this stage's main session
@@ -10907,6 +11021,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    if (!was_idle && m.kv_copy != nullptr) {
+        if (const cudaError_t cst = cudaStreamSynchronize(m.kv_copy); cst != cudaSuccess) {
+            err = std::string("prefill: KV copy stream: ") + cudaGetErrorString(cst);
+            return false;
+        }
+    }
+    m.idle = true;
     stats_.ms_total += ms_since(t_start);
     std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "
                          "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld fused); %.0f ms (host: "

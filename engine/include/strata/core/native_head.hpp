@@ -42,6 +42,13 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
+    /// Repack Q8_0 weights in-place into [hi_tiled | lo_tiled | d_tiled] (0 B extra weight VRAM, ~5.3 MiB scratch).
+    /// Must be called AFTER MtpDrafter::bind / Dflash2Drafter::bind finish gathering draft rows from raw weights.
+    bool enable_bitplane_inplace();
+    /// True when weights_ currently holds the in-place repacked Q8_0 bit-plane layout.
+    bool is_bitplane_inplace() const;
+    /// Helper matching MtpDrafter::bind's draft_vocab.bin check (false when MTP drafts over the full head).
+    static bool mtp_has_draft_vocab(const std::string& mtp_dir, const std::string& mtp_draft_vocab);
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
     int peer_device() const { return peer_device_; }

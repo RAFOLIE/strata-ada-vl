@@ -34,6 +34,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #endif
+#include "strata/core/conversation_spill.hpp"
 
 // Format v1 stores integers and floats as this machine holds them in memory; it is defined as little-endian with
 // IEEE-754 floats, so a build where that is not the memory layout is refused rather than writing another format.
@@ -1321,6 +1322,773 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
         ok = read_impl(path, id, image, bytes, error, limits, st);
     } catch (const std::bad_alloc&) {
         error = "session file: out of memory while reading " + path;
+        st.error = SessionError::memory;
+        ok = false;
+    }
+    if (status) *status = st;
+    return ok;
+}
+
+// ---- Internal spill-only shared-prefix base (SPBAS1\x01) & compact delta (SPDLT1\x01) formats ----
+// User-facing STRSESS\x01 session files above remain 100% unchanged.
+namespace {
+constexpr char kBaseMagic[8]  = {'S', 'P', 'B', 'A', 'S', '1', '\x01', '\x00'};
+constexpr char kBaseEnd[8]    = {'S', 'P', 'B', 'E', 'N', 'D', '\x01', '\x00'};
+constexpr char kDeltaMagic[8] = {'S', 'P', 'D', 'L', 'T', '1', '\x01', '\x00'};
+constexpr char kDeltaEnd[8]   = {'S', 'P', 'D', 'E', 'N', 'D', '\x01', '\x00'};
+
+std::array<const ConversationBuffer*, 5> kv_parts(const ConversationKv& k) {
+    return {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+}
+std::array<ConversationBuffer*, 5> kv_parts_mut(ConversationKv& k) {
+    return {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+}
+
+void spill_header_bytes(uint8_t* h, const char magic[8], const SessionFileIdentity& id,
+                        uint64_t payload, uint64_t base_id, uint64_t base_tokens) {
+    std::memset(h, 0, kHeader);
+    std::memcpy(h, magic, 8);
+    const uint32_t version = kVersion, size = kHeader;
+    std::memcpy(h + 8, &version, 4);
+    std::memcpy(h + 12, &size, 4);
+    std::memcpy(h + 16, &id.model, 8);
+    std::memcpy(h + 24, &id.config, 8);
+    std::memcpy(h + 32, &payload, 8);
+    std::memcpy(h + 40, &base_id, 8);
+    std::memcpy(h + 48, &base_tokens, 8);
+    const uint64_t hh = session_hash64(h, 56, 0);
+    std::memcpy(h + 56, &hh, 8);
+}
+
+bool parse_spill_header(const uint8_t h[kHeader], const char expected_magic[8], const SessionFileIdentity& id,
+                        uint64_t file_size, uint64_t& payload, uint64_t& base_id, uint64_t& base_tokens,
+                        std::string& error, const char* label) {
+    uint32_t version = 0, hsize = 0;
+    uint64_t model = 0, config = 0, hh = 0;
+    std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
+    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
+    std::memcpy(&base_id, h + 40, 8); std::memcpy(&base_tokens, h + 48, 8); std::memcpy(&hh, h + 56, 8);
+    if (std::memcmp(h, expected_magic, 8) != 0) { error = std::string(label) + ": invalid magic"; return false; }
+    if (hh != session_hash64(h, 56, 0)) { error = std::string(label) + ": header checksum mismatch"; return false; }
+    if (version != kVersion || hsize != kHeader) { error = std::string(label) + ": unsupported header version/size"; return false; }
+    if (model != id.model) { error = std::string(label) + ": model fingerprint differs"; return false; }
+    if (config != id.config) { error = std::string(label) + ": config fingerprint differs"; return false; }
+    if (payload > file_size || file_size - kHeader - kTrailer != payload) {
+        error = std::string(label) + ": file size does not match header payload";
+        return false;
+    }
+    if (base_id == 0 || base_tokens == 0) { error = std::string(label) + ": invalid base_id or base_tokens"; return false; }
+    return true;
+}
+
+void put_buffer_slice(Out& o, const ConversationBuffer& b, size_t offset, size_t count) {
+    if (!o.f) { o.count(count); return; }
+    if (count == 0) return;
+    if (!b.visit(offset, count, [&](const uint8_t* p, size_t c, size_t) { o.raw(p, c); return o.ok; }))
+        o.ok = false;
+}
+
+bool imgs_match_prefix(const std::vector<ConversationImageKey>& a, const std::vector<ConversationImageKey>& b,
+                       int64_t prefix_tokens) {
+    size_t ia = 0, ib = 0;
+    while (ia < a.size() && a[ia].start < prefix_tokens) {
+        if (ib >= b.size() || b[ib].start >= prefix_tokens || !(a[ia] == b[ib])) return false;
+        ++ia; ++ib;
+    }
+    return ib >= b.size() || b[ib].start >= prefix_tokens;
+}
+
+void put_base_payload(Out& o, const SavedConversation& image, const SpillPrefixSpec& spec) {
+    for (int64_t g : spec.geometry) o.i64(g);
+    o.i64(spec.layer_lo); o.i64(spec.layer_hi);
+    o.u64(spec.cvec ? 1 : 0);
+#ifdef STRATA_WITH_LOOP
+    o.u64(spec.loop_key);
+#else
+    o.u64(0);
+#endif
+    o.vec(spec.prefix_ids);
+    o.u64(spec.prefix_imgs.size());
+    for (const auto& k : spec.prefix_imgs) { o.i64(k.start); o.u64(k.hash); }
+    o.u64(spec.layers.size());
+    // Emit all layer descriptors, prefix hashes, and keep sizes before raw KV bytes so inspect is O(metadata).
+    for (size_t j = 0; j < spec.layers.size(); ++j) {
+        const auto& d = spec.layers[j];
+        o.i64((int64_t) d.format); o.i64(d.heads); o.i64(d.head_dim); o.i64(d.page_size); o.i64(d.idx_dim);
+        o.u64(spec.prefix_hash64[j]);
+        for (size_t p = 0; p < 5; ++p) o.u64(spec.keep_bytes[j][p]);
+    }
+    for (size_t j = 0; j < spec.layers.size(); ++j) {
+        const auto parts = kv_parts(image.kv[j]);
+        for (size_t p = 0; p < 5; ++p)
+            put_buffer_slice(o, *parts[p], 0, (size_t) spec.keep_bytes[j][p]);
+    }
+}
+
+void put_delta_payload(Out& o, const SavedConversation& image, const SpillPrefixSpec& spec) {
+    for (int64_t g : image.geometry) o.i64(g);
+    o.i64(image.layer_lo); o.i64(image.layer_hi);
+    o.u64(image.cvec ? 1 : 0);
+#ifdef STRATA_WITH_LOOP
+    o.u64(image.loop_key);
+#else
+    o.u64(0);
+#endif
+    o.u64(image.kv.size());
+    // Emit layer descriptors + prefix hashes + keep/total sizes upfront so reader validates RAM donor before payload alloc.
+    for (size_t j = 0; j < image.kv.size(); ++j) {
+        const auto& k = image.kv[j];
+        const auto parts = kv_parts(k);
+        put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
+        o.u64(spec.prefix_hash64[j]);
+        for (size_t p = 0; p < 5; ++p) o.u64(spec.keep_bytes[j][p]);
+        for (size_t p = 0; p < 5; ++p) o.u64(parts[p]->size());
+    }
+    put_checkpoint(o, image.live);
+    o.u64(image.checkpoints.size());
+    for (const auto& c : image.checkpoints) put_checkpoint(o, c);
+    for (size_t j = 0; j < image.kv.size(); ++j) {
+        const auto parts = kv_parts(image.kv[j]);
+        for (size_t p = 0; p < 5; ++p) {
+            const size_t keep = (size_t) spec.keep_bytes[j][p];
+            const size_t total = parts[p]->size();
+            put_buffer_slice(o, *parts[p], keep, total - keep);
+        }
+    }
+}
+
+bool write_spill_file_impl(const std::string& path, const char magic[8], const char end_marker[8],
+                           const SessionFileIdentity& id, uint64_t base_id, uint64_t base_tokens,
+                           const std::function<void(Out&)>& emit_payload, size_t& bytes, std::string& error,
+                           const SessionWriteOptions& opt, SessionStatus& st, const char* label) {
+    st = {};
+    st.error = SessionError::invalid;
+    Out sizing;
+    emit_payload(sizing);
+    if (!sizing.ok || sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||
+        sizing.n + kHeader + kTrailer > (uint64_t) std::numeric_limits<size_t>::max()) {
+        error = std::string(label) + ": state is too large";
+        return false;
+    }
+    const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
+    st.error = SessionError::io;
+    if (opt.min_free_bytes) {
+        uint64_t avail = 0;
+        if (!free_space(path, avail)) { error = std::string(label) + ": cannot read free disk space"; return false; }
+        if (avail < total || avail - total < opt.min_free_bytes) {
+            st.error = SessionError::storage;
+            error = std::string(label) + ": not enough disk space";
+            return false;
+        }
+    }
+    Publisher pub;
+    if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
+    RawFile raw;
+    if (!pub.create_temp(raw, error)) {
+        st.error = raw.kind();
+        error = std::string(label) + ": cannot create temp file: " + error;
+        return false;
+    }
+    FileSink f(raw);
+    if (!f.ok()) { st.error = SessionError::memory; error = std::string(label) + ": " + f.error(); return false; }
+    if (opt.progress) f.progress.emplace(opt.progress);
+    f.phase = opt.phase;
+    f.expected = total;
+    if (f.progress) (*f.progress)(0, total);
+    const std::function<int(const char*)>* fault = opt.fault ? &opt.fault : nullptr;
+    f.write_fault = injected(fault, "write");
+    f.flush_fault = injected(fault, "file_flush");
+    uint8_t h[kHeader];
+    spill_header_bytes(h, magic, id, payload, base_id, base_tokens);
+    bool ok = f.write(h, kHeader);
+    SessionHasher hash(0);
+    Out out;
+    out.f = &f;
+    out.hash = &hash;
+    if (ok) emit_payload(out);
+    ok = ok && out.ok && out.n == payload;
+    if (ok) {
+        const uint64_t ph = hash.digest();
+        ok = f.write(&ph, 8) && f.write(end_marker, 8);
+    }
+    ok = f.finish(opt.durable) && ok;
+    std::string why;
+    if (!ok) {
+        why = f.error();
+        st.error = f.kind();
+    } else {
+        if (opt.phase) opt.phase("publish", total);
+        if (pub.publish(why, opt.durable, st, fault)) {
+            st.error = SessionError::none;
+            bytes = (size_t) total;
+            return true;
+        }
+    }
+    error = std::string(label) + ": writing " + path + " failed" + (why.empty() ? std::string() : ": " + why);
+    return false;
+}
+
+struct DeltaLayerMeta {
+    int format = 0;
+    int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
+    uint64_t prefix_hash64 = 0;
+    std::array<uint64_t, 5> keep{};
+    std::array<uint64_t, 5> total{};
+};
+
+bool verify_cow_donor(const SavedConversation& donor, const SavedConversation& header_meta, uint64_t base_tokens,
+                      const std::vector<DeltaLayerMeta>& meta) {
+    if (!donor.stage_images.empty() || donor.geometry != header_meta.geometry ||
+        donor.layer_lo != header_meta.layer_lo || donor.layer_hi != header_meta.layer_hi ||
+        donor.cvec != header_meta.cvec || donor.kv.size() != meta.size() ||
+        donor.live.ids.size() < base_tokens)
+        return false;
+#ifdef STRATA_WITH_LOOP
+    if (donor.loop_key != header_meta.loop_key) return false;
+#endif
+    for (size_t j = 0; j < meta.size(); ++j) {
+        const auto& dk = donor.kv[j];
+        const auto& m = meta[j];
+        if (dk.format != m.format || dk.heads != m.heads || dk.head_dim != m.head_dim ||
+            dk.page_size != m.page_size || dk.idx_dim != m.idx_dim || dk.cells < (int64_t) base_tokens)
+            return false;
+        const auto dparts = kv_parts(dk);
+        for (size_t p = 0; p < 5; ++p)
+            if (dparts[p]->size() < m.keep[p]) return false;
+        if (spill_hash_kv_prefix(dk, m.keep) != m.prefix_hash64) return false;
+    }
+    return true;
+}
+
+bool read_delta_impl(const std::string& delta_path, const std::string& base_path, const SessionFileIdentity& id,
+                     SavedConversation& image, size_t& bytes, std::string& error, const SessionReadLimits& limits,
+                     SessionStatus& st, const SavedConversation* cow_donor, bool* used_cow_donor) {
+    error.clear();
+    st = {};
+    st.error = SessionError::invalid;
+    if (used_cow_donor) *used_cow_donor = false;
+
+    RawFile raw;
+    uint64_t delta_size = 0;
+    if (!raw.open_session(delta_path, delta_size)) {
+        st.error = raw.refused() ? SessionError::invalid : raw.kind();
+        error = "delta spill: " + delta_path + ": " + raw.error();
+        return false;
+    }
+    if (delta_size < kHeader + kTrailer) { error = "delta spill: size below minimum"; return false; }
+    const uint64_t max_allowed = std::min(limits.max_file_bytes, sat_add(session_read_max_file_bytes(limits), 65536));
+    if (delta_size > max_allowed || delta_size > (uint64_t) std::numeric_limits<size_t>::max()) {
+        error = "delta spill: size exceeds engine limits";
+        return false;
+    }
+    FileSource f(raw);
+    if (!f.ok()) { st.error = SessionError::memory; error = "delta spill: " + f.error(); return false; }
+    if (limits.progress) f.progress.emplace(limits.progress);
+    f.expected = delta_size;
+    uint8_t h[kHeader];
+    if (!f.read(h, kHeader)) { st.error = f.kind(); error = "delta spill: header read error: " + f.error(); return false; }
+    uint64_t delta_payload = 0, base_id = 0, base_tokens = 0;
+    if (!parse_spill_header(h, kDeltaMagic, id, delta_size, delta_payload, base_id, base_tokens, error, "delta spill"))
+        return false;
+    if (base_tokens > limits.max_tokens) { error = "delta spill: base_tokens exceeds limit"; return false; }
+
+    SavedConversation parsed;
+    In in{&f, SessionHasher(0), delta_payload, error, limits};
+    for (auto& g : parsed.geometry) if (!in.i64(g)) { st.error = in.kind; return false; }
+    if (limits.geometry && *limits.geometry != parsed.geometry) {
+        error = "delta spill: saved with another model geometry";
+        return false;
+    }
+    uint64_t cvec = 0, loop_key = 0;
+    if (!in.i64(parsed.layer_lo) || !in.i64(parsed.layer_hi) || !in.u64(cvec) || !in.u64(loop_key)) {
+        st.error = in.kind;
+        return false;
+    }
+    if (limits.layer_range &&
+        (limits.layer_range->first != parsed.layer_lo || limits.layer_range->second != parsed.layer_hi)) {
+        error = "delta spill: saved with another layer range";
+        return false;
+    }
+    if (cvec > 1) { error = "delta spill: invalid cvec flag"; return false; }
+    parsed.cvec = cvec == 1;
+#ifdef STRATA_WITH_LOOP
+    parsed.loop_key = loop_key;
+#else
+    if (loop_key != 0) { error = "delta spill: unexpected loop_key"; return false; }
+#endif
+    uint64_t n_layers = 0;
+    if (!in.count(n_layers, 144, limits.max_kv_layers) || n_layers == 0) {
+        st.error = in.kind;
+        if (error.empty()) error = "delta spill: invalid KV layer count";
+        return false;
+    }
+    std::vector<DeltaLayerMeta> meta((size_t) n_layers);
+    uint64_t total_delta_kv_bytes = 0;
+    for (size_t j = 0; j < meta.size(); ++j) {
+        auto& m = meta[j];
+        int64_t format = 0;
+        if (!in.i64(format) || !in.i64(m.cells) || !in.i64(m.heads) || !in.i64(m.head_dim) ||
+            !in.i64(m.page_size) || !in.i64(m.pooled_rows) || !in.i64(m.idx_dim) || !in.u64(m.prefix_hash64)) {
+            st.error = in.kind;
+            return false;
+        }
+        if (format < INT32_MIN || format > INT32_MAX || m.page_size <= 0 || m.cells < (int64_t) base_tokens) {
+            error = "delta spill: invalid KV layer header";
+            return false;
+        }
+        m.format = (int) format;
+        for (size_t p = 0; p < 5; ++p) if (!in.u64(m.keep[p])) { st.error = in.kind; return false; }
+        for (size_t p = 0; p < 5; ++p) if (!in.u64(m.total[p])) { st.error = in.kind; return false; }
+        for (size_t p = 0; p < 5; ++p) {
+            const uint64_t lim = j < limits.max_kv_bytes.size() ? limits.max_kv_bytes[j][p] : UINT64_MAX;
+            if (m.keep[p] > m.total[p] || m.total[p] > lim ||
+                m.total[p] > (uint64_t) std::numeric_limits<size_t>::max()) {
+                error = "delta spill: KV part size exceeds limit";
+                return false;
+            }
+            const uint64_t diff = m.total[p] - m.keep[p];
+            if (diff > in.left || total_delta_kv_bytes > in.left - diff) {
+                error = "delta spill: KV delta sizes exceed remaining payload";
+                return false;
+            }
+            total_delta_kv_bytes += diff;
+        }
+    }
+
+    // Decide RAM-donor zero-copy fast path vs SSD base fallback path BEFORE calling limits.admit.
+    const bool donor_ok = cow_donor != nullptr && verify_cow_donor(*cow_donor, parsed, base_tokens, meta);
+    if (donor_ok) {
+        if (limits.admit) {
+            std::string why;
+            if (!limits.admit(session_read_peak_bytes(delta_size), why)) {
+                st.error = SessionError::memory;
+                error = "session file: " + why;
+                return false;
+            }
+        }
+        if (!get_checkpoint(in, parsed.live)) { st.error = in.kind; return false; }
+        if (parsed.live.ids.size() < base_tokens ||
+            !std::equal(parsed.live.ids.begin(), parsed.live.ids.begin() + (std::ptrdiff_t) base_tokens,
+                        cow_donor->live.ids.begin()) ||
+            !imgs_match_prefix(parsed.live.imgs, cow_donor->live.imgs, (int64_t) base_tokens)) {
+            error = "delta spill: RAM donor tokens/images disagree with delta";
+            return false;
+        }
+        uint64_t n_ckpts = 0;
+        if (!in.count(n_ckpts, 72, limits.max_checkpoints)) { st.error = in.kind; return false; }
+        parsed.checkpoints.resize((size_t) n_ckpts);
+        for (auto& c : parsed.checkpoints) if (!get_checkpoint(in, c)) { st.error = in.kind; return false; }
+
+        parsed.kv.resize(meta.size());
+        for (size_t j = 0; j < meta.size(); ++j) {
+            auto& dst_kv = parsed.kv[j];
+            const auto& m = meta[j];
+            dst_kv.format = m.format; dst_kv.cells = m.cells; dst_kv.heads = m.heads;
+            dst_kv.head_dim = m.head_dim; dst_kv.page_size = m.page_size;
+            dst_kv.pooled_rows = m.pooled_rows; dst_kv.idx_dim = m.idx_dim;
+            const auto dparts = kv_parts(cow_donor->kv[j]);
+            auto dst_parts = kv_parts_mut(dst_kv);
+            for (size_t p = 0; p < 5; ++p) {
+                const size_t keep = (size_t) m.keep[p];
+                const size_t total = (size_t) m.total[p];
+                const size_t diff = total - keep;
+                if (keep > 0) {
+                    *dst_parts[p] = dparts[p]->share_cow();
+                    dst_parts[p]->truncate_shared_prefix(keep);
+                } else {
+                    *dst_parts[p] = {};
+                }
+                if (diff > 0) {
+                    dst_parts[p]->resize_for_overwrite(total);
+                    if (!dst_parts[p]->visit(keep, diff, [&](uint8_t* ptr, size_t c, size_t) { return in.raw(ptr, c); })) {
+                        st.error = in.kind;
+                        return false;
+                    }
+                }
+            }
+        }
+        if (in.left != 0) { error = "delta spill: unparsed trailing payload bytes"; return false; }
+        uint8_t t[kTrailer];
+        if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "delta spill: trailer read error: " + f.error(); return false; }
+        uint64_t ph = 0;
+        std::memcpy(&ph, t, 8);
+        if (ph != in.hash.digest()) { error = "delta spill: payload checksum mismatch"; return false; }
+        if (std::memcmp(t + 8, kDeltaEnd, 8) != 0) { error = "delta spill: bad end marker"; return false; }
+        image = std::move(parsed);
+        bytes = (size_t) delta_size;
+        if (used_cow_donor) *used_cow_donor = true;
+        st.error = SessionError::none;
+        return true;
+    }
+
+    // Fallback path: read prefix-<base_id>.base + conv-<serial>.delta sequentially.
+    if (base_path.empty()) { error = "delta spill: missing base file for fallback restore"; return false; }
+    RawFile base_raw;
+    uint64_t base_size = 0;
+    if (!base_raw.open_session(base_path, base_size)) {
+        st.error = base_raw.refused() ? SessionError::invalid : base_raw.kind();
+        error = "delta base: " + base_path + ": " + base_raw.error();
+        return false;
+    }
+    if (base_size < kHeader + kTrailer) { error = "delta base: size below minimum"; return false; }
+    FileSource bf(base_raw);
+    if (!bf.ok()) { st.error = SessionError::memory; error = "delta base: " + bf.error(); return false; }
+    uint8_t bh[kHeader];
+    if (!bf.read(bh, kHeader)) { st.error = bf.kind(); error = "delta base: header read error: " + bf.error(); return false; }
+    uint64_t base_payload = 0, b_base_id = 0, b_base_tokens = 0;
+    if (!parse_spill_header(bh, kBaseMagic, id, base_size, base_payload, b_base_id, b_base_tokens, error, "delta base"))
+        return false;
+    if (b_base_id != base_id || b_base_tokens != base_tokens) {
+        error = "delta base: base_id or base_tokens disagrees with delta";
+        return false;
+    }
+    if (limits.admit) {
+        std::string why;
+        if (!limits.admit(session_read_peak_bytes(sat_add(base_size, delta_size)), why)) {
+            st.error = SessionError::memory;
+            error = "session file: " + why;
+            return false;
+        }
+    }
+    In bin{&bf, SessionHasher(0), base_payload, error, limits};
+    std::array<int64_t, 18> b_geom{};
+    int64_t b_lo = 0, b_hi = 0;
+    uint64_t b_cvec = 0, b_loop = 0;
+    for (auto& g : b_geom) if (!bin.i64(g)) { st.error = bin.kind; return false; }
+    if (!bin.i64(b_lo) || !bin.i64(b_hi) || !bin.u64(b_cvec) || !bin.u64(b_loop)) { st.error = bin.kind; return false; }
+    if (b_geom != parsed.geometry || b_lo != parsed.layer_lo || b_hi != parsed.layer_hi ||
+        (b_cvec == 1) != parsed.cvec || b_cvec > 1
+#ifdef STRATA_WITH_LOOP
+        || b_loop != parsed.loop_key
+#else
+        || b_loop != 0
+#endif
+    ) {
+        error = "delta base: geometry/cvec/loop metadata disagrees with delta";
+        return false;
+    }
+    std::vector<int32_t> base_ids;
+    if (!bin.vec(base_ids, limits.max_tokens) || base_ids.size() != base_tokens) {
+        st.error = bin.kind;
+        if (error.empty()) error = "delta base: invalid prefix_ids length";
+        return false;
+    }
+    uint64_t n_bimgs = 0;
+    if (!bin.count(n_bimgs, 16, limits.max_tokens)) { st.error = bin.kind; return false; }
+    std::vector<ConversationImageKey> base_imgs((size_t) n_bimgs);
+    for (auto& im : base_imgs) if (!bin.i64(im.start) || !bin.u64(im.hash)) { st.error = bin.kind; return false; }
+    uint64_t b_layers = 0;
+    if (!bin.u64(b_layers) || b_layers != meta.size()) {
+        st.error = bin.kind;
+        if (error.empty()) error = "delta base: layer count disagrees with delta";
+        return false;
+    }
+    for (size_t j = 0; j < meta.size(); ++j) {
+        int64_t fmt = 0, heads = 0, hdim = 0, ps = 0, idim = 0;
+        uint64_t ph64 = 0;
+        if (!bin.i64(fmt) || !bin.i64(heads) || !bin.i64(hdim) || !bin.i64(ps) || !bin.i64(idim) || !bin.u64(ph64)) {
+            st.error = bin.kind;
+            return false;
+        }
+        const auto& m = meta[j];
+        if (fmt != (int64_t) m.format || heads != m.heads || hdim != m.head_dim ||
+            ps != m.page_size || idim != m.idx_dim || ph64 != m.prefix_hash64) {
+            error = "delta base: layer layout or prefix_hash64 disagrees with delta";
+            return false;
+        }
+        for (size_t p = 0; p < 5; ++p) {
+            uint64_t bk = 0;
+            if (!bin.u64(bk) || bk != m.keep[p]) {
+                st.error = bin.kind;
+                if (error.empty()) error = "delta base: keep_bytes disagrees with delta";
+                return false;
+            }
+        }
+    }
+    parsed.kv.resize(meta.size());
+    for (size_t j = 0; j < meta.size(); ++j) {
+        auto& dst_kv = parsed.kv[j];
+        const auto& m = meta[j];
+        dst_kv.format = m.format; dst_kv.cells = m.cells; dst_kv.heads = m.heads;
+        dst_kv.head_dim = m.head_dim; dst_kv.page_size = m.page_size;
+        dst_kv.pooled_rows = m.pooled_rows; dst_kv.idx_dim = m.idx_dim;
+        auto dst_parts = kv_parts_mut(dst_kv);
+        for (size_t p = 0; p < 5; ++p) {
+            const size_t keep = (size_t) m.keep[p];
+            const size_t total = (size_t) m.total[p];
+            if (total > 0) dst_parts[p]->resize_for_overwrite(total);
+            if (keep > 0 && !dst_parts[p]->visit(0, keep, [&](uint8_t* ptr, size_t c, size_t) { return bin.raw(ptr, c); })) {
+                st.error = bin.kind;
+                return false;
+            }
+        }
+    }
+    if (bin.left != 0) { error = "delta base: unparsed trailing payload bytes"; return false; }
+    uint8_t bt[kTrailer];
+    if (!bf.read(bt, kTrailer)) { st.error = bf.kind(); error = "delta base: trailer read error: " + bf.error(); return false; }
+    uint64_t bph = 0;
+    std::memcpy(&bph, bt, 8);
+    if (bph != bin.hash.digest()) { error = "delta base: payload checksum mismatch"; return false; }
+    if (std::memcmp(bt + 8, kBaseEnd, 8) != 0) { error = "delta base: bad end marker"; return false; }
+    for (size_t j = 0; j < meta.size(); ++j) {
+        if (spill_hash_kv_prefix(parsed.kv[j], meta[j].keep) != meta[j].prefix_hash64) {
+            error = "delta base: reconstructed prefix_hash64 mismatch";
+            return false;
+        }
+    }
+
+    // Finish reading delta payload (live, checkpoints, and [keep, total) tail KV slices).
+    if (!get_checkpoint(in, parsed.live)) { st.error = in.kind; return false; }
+    if (parsed.live.ids.size() < base_tokens ||
+        !std::equal(base_ids.begin(), base_ids.end(), parsed.live.ids.begin()) ||
+        !imgs_match_prefix(base_imgs, parsed.live.imgs, (int64_t) base_tokens)) {
+        error = "delta spill: live prefix tokens/images disagree with base";
+        return false;
+    }
+    uint64_t n_ckpts = 0;
+    if (!in.count(n_ckpts, 72, limits.max_checkpoints)) { st.error = in.kind; return false; }
+    parsed.checkpoints.resize((size_t) n_ckpts);
+    for (auto& c : parsed.checkpoints) if (!get_checkpoint(in, c)) { st.error = in.kind; return false; }
+    for (size_t j = 0; j < meta.size(); ++j) {
+        const auto& m = meta[j];
+        auto dst_parts = kv_parts_mut(parsed.kv[j]);
+        for (size_t p = 0; p < 5; ++p) {
+            const size_t keep = (size_t) m.keep[p];
+            const size_t total = (size_t) m.total[p];
+            const size_t diff = total - keep;
+            if (diff > 0 && !dst_parts[p]->visit(keep, diff, [&](uint8_t* ptr, size_t c, size_t) { return in.raw(ptr, c); })) {
+                st.error = in.kind;
+                return false;
+            }
+        }
+    }
+    if (in.left != 0) { error = "delta spill: unparsed trailing payload bytes"; return false; }
+    uint8_t dt[kTrailer];
+    if (!f.read(dt, kTrailer)) { st.error = f.kind(); error = "delta spill: trailer read error: " + f.error(); return false; }
+    uint64_t dph = 0;
+    std::memcpy(&dph, dt, 8);
+    if (dph != in.hash.digest()) { error = "delta spill: payload checksum mismatch"; return false; }
+    if (std::memcmp(dt + 8, kDeltaEnd, 8) != 0) { error = "delta spill: bad end marker"; return false; }
+
+    image = std::move(parsed);
+    bytes = (size_t) delta_size;
+    st.error = SessionError::none;
+    return true;
+}
+} // namespace
+
+bool spill_compute_prefix_keep(const SavedConversation& image, int64_t base_tokens,
+                               std::vector<std::array<uint64_t, 5>>& keep_bytes, uint64_t& total_keep_bytes) {
+    keep_bytes.clear();
+    total_keep_bytes = 0;
+    if (!image.stage_images.empty() || image.kv.empty() || base_tokens <= 0 ||
+        (int64_t) image.live.ids.size() < base_tokens)
+        return false;
+    keep_bytes.resize(image.kv.size());
+    const int64_t live_tokens = (int64_t) image.live.ids.size();
+    for (size_t j = 0; j < image.kv.size(); ++j) {
+        const auto& k = image.kv[j];
+        if (k.page_size <= 0 || k.cells <= 0 || base_tokens > k.cells || (base_tokens % k.page_size) != 0)
+            return false;
+        const auto parts = kv_parts(k);
+        for (size_t p = 0; p < 4; ++p) {
+            const size_t sz = parts[p]->size();
+            if (sz == 0) { keep_bytes[j][p] = 0; continue; }
+            if (sz % (size_t) k.cells != 0) return false;
+            const uint64_t row = (uint64_t) (sz / (size_t) k.cells);
+            const uint64_t kb = sat_mul(row, (uint64_t) base_tokens);
+            if (kb > sz) return false;
+            keep_bytes[j][p] = kb;
+            total_keep_bytes = sat_add(total_keep_bytes, kb);
+        }
+        // Part 4 (pooled): deduplicate completed immutable rows [0, base_tokens / page_size) strictly before the moving spare row.
+        keep_bytes[j][4] = 0;
+        const size_t psz = parts[4]->size();
+        if (psz > 0 && k.pooled_rows > 0 && k.idx_dim > 0) {
+            const uint64_t row_b = sat_mul((uint64_t) k.idx_dim, sizeof(float));
+            const int64_t keep_rows = base_tokens / k.page_size;
+            if (sat_mul((uint64_t) k.pooled_rows, row_b) == psz &&
+                k.pooled_rows == live_tokens / k.page_size + 1 && keep_rows < k.pooled_rows) {
+                const uint64_t kb = sat_mul((uint64_t) keep_rows, row_b);
+                if (kb <= psz) {
+                    keep_bytes[j][4] = kb;
+                    total_keep_bytes = sat_add(total_keep_bytes, kb);
+                }
+            }
+        }
+    }
+    return total_keep_bytes > 0;
+}
+
+uint64_t spill_hash_kv_prefix(const ConversationKv& layer, const std::array<uint64_t, 5>& keep) {
+    SessionHasher h(0x5350444c54314b56ull);   // "SPDLT1KV"
+    const int64_t meta[5] = {(int64_t) layer.format, layer.heads, layer.head_dim, layer.page_size, layer.idx_dim};
+    h.update(meta, sizeof meta);
+    h.update(keep.data(), sizeof(uint64_t) * 5);
+    const auto parts = kv_parts(layer);
+    for (size_t p = 0; p < 5; ++p) {
+        if (keep[p] == 0) continue;
+        (void) parts[p]->visit(0, (size_t) keep[p], [&](const uint8_t* ptr, size_t n, size_t) {
+            h.update(ptr, n);
+            return true;
+        });
+    }
+    return h.digest();
+}
+
+bool spill_build_prefix_spec(const SavedConversation& image, uint64_t base_id, int64_t base_tokens,
+                             SpillPrefixSpec& out) {
+    out = {};
+    uint64_t total_keep = 0;
+    if (!spill_compute_prefix_keep(image, base_tokens, out.keep_bytes, total_keep)) return false;
+    out.base_id = base_id;
+    out.base_tokens = base_tokens;
+    out.geometry = image.geometry;
+    out.layer_lo = image.layer_lo;
+    out.layer_hi = image.layer_hi;
+    out.cvec = image.cvec;
+#ifdef STRATA_WITH_LOOP
+    out.loop_key = image.loop_key;
+#endif
+    out.prefix_ids.assign(image.live.ids.begin(), image.live.ids.begin() + (std::ptrdiff_t) base_tokens);
+    for (const auto& im : image.live.imgs)
+        if (im.start < base_tokens) out.prefix_imgs.push_back(im);
+    out.layers.resize(image.kv.size());
+    out.prefix_hash64.resize(image.kv.size());
+    for (size_t j = 0; j < image.kv.size(); ++j) {
+        const auto& k = image.kv[j];
+        out.layers[j] = SpillKvLayerDesc{k.format, k.heads, k.head_dim, k.page_size, k.idx_dim};
+        out.prefix_hash64[j] = spill_hash_kv_prefix(k, out.keep_bytes[j]);
+    }
+    return true;
+}
+
+bool spill_base_file_write(const std::string& path, const SavedConversation& image, const SpillPrefixSpec& spec,
+                           const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                           const SessionWriteOptions& options, SessionStatus* status) {
+    SessionStatus st{};
+    bool ok = false;
+    try {
+        if (has_stage_parts(image) || !image.stage_images.empty() ||
+            spec.base_id == 0 || spec.base_tokens <= 0 || image.kv.size() != spec.layers.size() ||
+            spec.keep_bytes.size() != spec.layers.size() || spec.prefix_hash64.size() != spec.layers.size()) {
+            st.error = SessionError::invalid;
+            error = "delta base: invalid prefix specification";
+        } else {
+            ok = write_spill_file_impl(
+                path, kBaseMagic, kBaseEnd, id, spec.base_id, (uint64_t) spec.base_tokens,
+                [&](Out& o) { put_base_payload(o, image, spec); }, bytes, error, options, st, "delta base");
+        }
+    } catch (const std::bad_alloc&) {
+        st.error = SessionError::memory;
+        error = "delta base: out of memory while writing " + path;
+        ok = false;
+    }
+    if (status) *status = st;
+    return ok;
+}
+
+bool spill_base_file_inspect(const std::string& path, const SessionFileIdentity& id, SpillPrefixSpec& spec_out,
+                             uint64_t& file_bytes, std::string& error) {
+    spec_out = {};
+    file_bytes = 0;
+    error.clear();
+    try {
+        RawFile raw;
+        uint64_t size = 0;
+        if (!raw.open_session(path, size)) { error = "delta base: " + raw.error(); return false; }
+        if (size < kHeader + kTrailer) { error = "delta base: size below minimum"; return false; }
+        FileSource f(raw);
+        if (!f.ok()) { error = "delta base: " + f.error(); return false; }
+        uint8_t h[kHeader];
+        if (!f.read(h, kHeader)) { error = "delta base: header read error"; return false; }
+        uint64_t payload = 0, base_id = 0, base_tokens = 0;
+        if (!parse_spill_header(h, kBaseMagic, id, size, payload, base_id, base_tokens, error, "delta base"))
+            return false;
+        SessionReadLimits open_limits;
+        In in{&f, SessionHasher(0), payload, error, open_limits};
+        SpillPrefixSpec s;
+        s.base_id = base_id;
+        s.base_tokens = (int64_t) base_tokens;
+        for (auto& g : s.geometry) if (!in.i64(g)) return false;
+        uint64_t cvec = 0, loop_key = 0;
+        if (!in.i64(s.layer_lo) || !in.i64(s.layer_hi) || !in.u64(cvec) || !in.u64(loop_key) || cvec > 1) return false;
+        s.cvec = cvec == 1;
+#ifdef STRATA_WITH_LOOP
+        s.loop_key = loop_key;
+#else
+        if (loop_key != 0) return false;
+#endif
+        if (!in.vec(s.prefix_ids) || s.prefix_ids.size() != base_tokens) return false;
+        uint64_t n_imgs = 0;
+        if (!in.count(n_imgs, 16)) return false;
+        s.prefix_imgs.resize((size_t) n_imgs);
+        for (auto& im : s.prefix_imgs) if (!in.i64(im.start) || !in.u64(im.hash)) return false;
+        uint64_t n_layers = 0;
+        if (!in.count(n_layers, 88) || n_layers == 0 || n_layers > 4096) return false;
+        s.layers.resize((size_t) n_layers);
+        s.prefix_hash64.resize((size_t) n_layers);
+        s.keep_bytes.resize((size_t) n_layers);
+        uint64_t expected_kv_bytes = 0;
+        for (size_t j = 0; j < s.layers.size(); ++j) {
+            int64_t fmt = 0;
+            auto& d = s.layers[j];
+            if (!in.i64(fmt) || !in.i64(d.heads) || !in.i64(d.head_dim) || !in.i64(d.page_size) ||
+                !in.i64(d.idx_dim) || !in.u64(s.prefix_hash64[j]) || fmt < INT32_MIN || fmt > INT32_MAX ||
+                d.page_size <= 0)
+                return false;
+            d.format = (int) fmt;
+            for (size_t p = 0; p < 5; ++p) {
+                if (!in.u64(s.keep_bytes[j][p])) return false;
+                if (s.keep_bytes[j][p] > in.left || expected_kv_bytes > in.left - s.keep_bytes[j][p]) return false;
+                expected_kv_bytes += s.keep_bytes[j][p];
+            }
+        }
+        if (expected_kv_bytes != in.left) { error = "delta base: KV payload length mismatch"; return false; }
+        spec_out = std::move(s);
+        file_bytes = size;
+        return true;
+    } catch (const std::bad_alloc&) {
+        error = "delta base: out of memory while inspecting " + path;
+        return false;
+    }
+}
+
+bool spill_delta_file_write(const std::string& path, const SavedConversation& image, const SpillPrefixSpec& spec,
+                            const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                            const SessionWriteOptions& options, SessionStatus* status) {
+    SessionStatus st{};
+    bool ok = false;
+    try {
+        if (has_stage_parts(image) || !image.stage_images.empty() ||
+            spec.base_id == 0 || spec.base_tokens <= 0 || image.kv.size() != spec.layers.size() ||
+            spec.keep_bytes.size() != spec.layers.size() || spec.prefix_hash64.size() != spec.layers.size()) {
+            st.error = SessionError::invalid;
+            error = "delta spill: invalid delta specification";
+        } else {
+            ok = write_spill_file_impl(
+                path, kDeltaMagic, kDeltaEnd, id, spec.base_id, (uint64_t) spec.base_tokens,
+                [&](Out& o) { put_delta_payload(o, image, spec); }, bytes, error, options, st, "delta spill");
+        }
+    } catch (const std::bad_alloc&) {
+        st.error = SessionError::memory;
+        error = "delta spill: out of memory while writing " + path;
+        ok = false;
+    }
+    if (status) *status = st;
+    return ok;
+}
+
+bool spill_delta_file_read(const std::string& delta_path, const std::string& base_path, const SessionFileIdentity& id,
+                           SavedConversation& image, size_t& bytes, std::string& error,
+                           const SessionReadLimits& limits, SessionStatus* status,
+                           const SavedConversation* cow_donor, bool* used_cow_donor) {
+    SessionStatus st{};
+    bool ok = false;
+    try {
+        ok = read_delta_impl(delta_path, base_path, id, image, bytes, error, limits, st, cow_donor, used_cow_donor);
+    } catch (const std::bad_alloc&) {
+        error = "delta spill: out of memory while reading " + delta_path;
         st.error = SessionError::memory;
         ok = false;
     }

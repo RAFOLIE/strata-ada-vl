@@ -1473,5 +1473,105 @@ int main() {
         check(after_evict.unchanged_tokens == 5 && !after_evict.kv[0].k.has_shared_segments() && cache.bytes() == 0,
               "after donor eviction, retained K/V is uniquely owned and still reusable");
     }
+    {
+        // v9 P0-2 Layer 1 Bug 1: Deduplicated physical_bytes() CoW accounting, 4-agent shared-prefix budget fit,
+        // additional_physical_bytes(), prefer_private eviction priority, guarded donor protection, and legacy toggle.
+        const size_t seg = ConversationBuffer::segment_bytes;   // 16 MiB
+        // Build a shared prefix buffer (16 MiB K + 16 MiB V = 32 MiB shared prefix per agent)
+        // plus ~1 MiB private suffix per agent -> 4 agents = ~132 MiB logical, ~36 MiB physical!
+        SavedConversation root;
+        root.live.ids.resize(16384);
+        for (size_t i = 0; i < 16384; ++i) root.live.ids[i] = 1000 + (int32_t) i;
+        root.live.gdn.resize(4096, 0x11);
+        root.kv.emplace_back();
+        root.kv[0].cells = 16384;
+        root.kv[0].page_size = 4;
+        root.kv[0].heads = 2;
+        root.kv[0].head_dim = 64;
+        root.kv[0].k.resize(seg, 0xA1);
+        root.kv[0].v.resize(seg, 0xB2);
+
+        auto make_agent = [&](int32_t tag) {
+            SavedConversation ag;
+            ag.live.ids = root.live.ids;
+            for (int32_t t = 0; t < 4096; ++t) ag.live.ids.push_back(tag * 100000 + t);
+            ag.live.gdn.resize(4096, (uint8_t) tag);
+            ag.kv.push_back(root.kv[0].share_cow());
+            ag.kv[0].cells = 20480;
+            ag.kv[0].k.resize_for_overwrite(seg + (512u << 10));
+            ag.kv[0].v.resize_for_overwrite(seg + (512u << 10));
+            ag.kv[0].k.visit(seg, 512u << 10, [tag](uint8_t* p, size_t n, size_t) { std::memset(p, tag, n); return true; });
+            ag.kv[0].v.visit(seg, 512u << 10, [tag](uint8_t* p, size_t n, size_t) { std::memset(p, tag + 10, n); return true; });
+            return ag;
+        };
+
+        auto a1 = make_agent(1), a2 = make_agent(2), a3 = make_agent(3), a4 = make_agent(4);
+        const size_t single_logical = a1.bytes();
+        check(single_logical >= 2 * seg + (1u << 20), "SavedConversation::bytes() stays logical for file sizing");
+
+        // Physical budget of 64 MiB: holds all 4 agents (~48 MiB physical: 32 MiB shared + 4 x 4 MiB private reserved)
+        // even though logical sum > 144 MiB!
+        const size_t budget = 64u << 20;
+        ConversationCache cache(budget, 8);
+        cache.set_cow_dedup(true);
+        uint64_t s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+        check(cache.put(std::move(a1), 0, &s1) &&
+              cache.put(std::move(a2), 0, &s2) &&
+              cache.put(std::move(a3), 0, &s3) &&
+              cache.put(std::move(a4), 0, &s4),
+              "4 CoW-sharing agents all park inside physical budget despite logical sum > 2x budget");
+        check(cache.size() == 4 && cache.evictions() == 0, "zero premature evictions under CoW physical accounting");
+        check(cache.logical_bytes() > 2 * budget, "logical_bytes exceeds 2x budget");
+        check(cache.physical_bytes() == cache.bytes() &&
+              cache.physical_bytes() >= (48u << 20) && cache.physical_bytes() < (50u << 20),
+              "physical_bytes deduplicates shared CoW segments across all 4 agents");
+
+        // Taking one agent leaves 3 sharing the same 32 MiB prefix; additional_physical_bytes() counts only private tail (~4 MiB)!
+        SavedConversation taken = cache.take(cache.index_of(s1));
+        const size_t net_held = cache.additional_physical_bytes(taken);
+        check(net_held >= (4u << 20) && net_held < (5u << 20) && net_held < taken.bytes() / 4,
+              "additional_physical_bytes excludes CoW segments already present in cache");
+        // Retaining taken->kv (non-cow_shared retain()) still deduplicates against remaining 3 agents even when logical > budget!
+        cache.retain(std::move(taken.kv), (int64_t) taken.live.ids.size(), {}, taken.live.ids);
+        check(cache.retained_tokens() == (int64_t) taken.live.ids.size() && cache.physical_bytes() < (50u << 20),
+              "retain() succeeds when logical_bytes > budget and deduplicates shared segments with entries_");
+        (void) cache.take_reuse();
+
+        // Guard donor s2 and check evictable_bytes / prefer_private eviction ordering:
+        // Add a pure shared-prefix base entry (0 private KV bytes) older than a short (<8K) entry.
+        SavedConversation pure_base;
+        pure_base.live.ids = root.live.ids;
+        pure_base.live.gdn.resize(4096, 0x55);
+        pure_base.kv.push_back(root.kv[0].share_cow());
+        SavedConversation short_req = image({901, 902, 903});
+        uint64_t s_base = 0, s_short = 0;
+        check(cache.put(std::move(pure_base), 0, &s_base) && cache.put(std::move(short_req), 0, &s_short),
+              "park pure shared base and short side request");
+        cache.guard(s2);
+        // Evicting while s2 is guarded cannot free the shared 32 MiB prefix (only s3 + s4 = ~8 MiB + metadata)!
+        const size_t ev_bytes = cache.evictable_bytes(false);
+        check(ev_bytes >= (8u << 20) && ev_bytes < (12u << 20),
+              "evictable_bytes reflects actual physical bytes freed while guarded donor holds shared prefix");
+        // 1st prefer_private eviction picks the short (<8K) entry first!
+        check(cache.evict_oldest(false, true) && cache.find(s_short) == nullptr && cache.find(s2) != nullptr,
+              "prefer_private evicts <8K short side request first and preserves guarded donor");
+        // Next prefer_private evictions pick entries with kv_private_bytes() > 0 (s3, s4) before pure_base (0 private KV)!
+        check(cache.evict_oldest(false, true) && cache.find(s3) == nullptr && cache.find(s_base) != nullptr,
+              "prefer_private evicts entry with private KV bytes before pure shared-prefix base");
+        check(cache.evict_oldest(false, true) && cache.find(s4) == nullptr && cache.find(s_base) != nullptr,
+              "prefer_private evicts second entry with private KV bytes before pure shared-prefix base");
+        check(cache.evict_oldest(false, true) && cache.find(s_base) == nullptr && cache.find(s2) != nullptr,
+              "prefer_private falls back to pure shared-prefix entry once private-KV entries are gone, keeping guarded donor");
+        check(!cache.evict_oldest(false, true) && cache.size() == 1 && cache.find(s2) != nullptr,
+              "guarded CoW donor is never evicted");
+        cache.unguard();
+
+        // Legacy STRATA_SPILL_COW_DELTA=0 mode restores logical accounting (triggers evictions under 64 MiB budget).
+        ConversationCache legacy(budget, 8);
+        legacy.set_cow_dedup(false);
+        check(legacy.put(make_agent(11)) && legacy.put(make_agent(12)), "legacy mode parks 2 agents within 64 MiB");
+        check(legacy.evictions() >= 1 || legacy.size() == 1,
+              "legacy logical accounting double-counts CoW segments and evicts under 64 MiB budget");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

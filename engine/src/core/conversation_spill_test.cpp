@@ -530,6 +530,324 @@ int main() {
         }
         sp.close();
     }
+    {
+        // v9 P0-2 Layer 1 (Bug 3 + longest_tokens) & Layer 2 (SPDLT1 delta spill + zero-copy RAM-donor CoW restore
+        // + SSD base fallback + refcount cleanup + persistent SPM3 restart + M2 VA safety)
+        const SessionFileIdentity id{0xCAFE, 0xBEEF};
+        const fs::path droot = fs::temp_directory_path() / ("strata-spill-v9-delta-" + std::to_string(std::random_device{}()));
+        fs::remove_all(droot, ec);
+
+        // Helper building a realistic multi-layer SavedConversation with deterministic bytes across all 5 KV parts + GDN + checkpoints.
+        auto make_agent = [](size_t prefix_tok, size_t suffix_tok, int32_t agent_id, const SavedConversation* cow_from = nullptr) {
+            const size_t total_tok = prefix_tok + suffix_tok;
+            const int64_t page_size = 4;
+            const int64_t cells = (int64_t) (((total_tok + (size_t) page_size - 1) / (size_t) page_size) * (size_t) page_size);
+            const int64_t heads = 2, head_dim = 64, idx_dim = 8;
+            const size_t k_row = (size_t) heads * (size_t) head_dim;           // 128 B/cell
+            const size_t s_row = (size_t) heads * (size_t) (head_dim / 64) * 2; // 4 B/cell
+            const int64_t pooled_rows = (int64_t) total_tok / page_size + 1;
+            const size_t p_row = (size_t) idx_dim * sizeof(float);             // 32 B/row
+
+            SavedConversation s;
+            s.geometry = {2048, 40, 4, 128, 16, 16, 4, 2048, 2048, 16, heads, head_dim, 4, idx_dim, 4, 256, 256, 512};
+            s.layer_lo = 0; s.layer_hi = 40; s.cvec = true;
+#ifdef STRATA_WITH_LOOP
+            s.loop_key = 0x12345;
+#endif
+            s.live.ids.resize(total_tok);
+            for (size_t i = 0; i < prefix_tok; ++i) s.live.ids[i] = 100 + (int32_t) i;
+            for (size_t i = 0; i < suffix_tok; ++i) s.live.ids[prefix_tok + i] = agent_id * 100000 + (int32_t) i;
+            s.live.imgs = {{4, 0xABCD01}, {(int64_t) prefix_tok + 2, (uint64_t) (0xEE00 + agent_id)}};
+            s.live.gdn.resize(8192);
+            for (size_t i = 0; i < s.live.gdn.size(); ++i) s.live.gdn[i] = (uint8_t) ((i * 7 + agent_id) & 0xFF);
+            s.live.ple.assign(128, (uint8_t) (agent_id + 3));
+            s.live.tails.assign(256, (uint8_t) (agent_id + 5));
+            s.live.dead.assign(64, (uint8_t) (agent_id + 7));
+            s.live.block_pos.assign(8, (uint8_t) (agent_id + 9));
+            s.live.used = (uint64_t) agent_id;
+
+            ConversationCheckpoint cp;
+            cp.ids.assign(s.live.ids.begin(), s.live.ids.begin() + (std::ptrdiff_t) prefix_tok);
+            cp.imgs = {{4, 0xABCD01}};
+            cp.gdn.assign(8192, (uint8_t) (0x33 + agent_id));
+            cp.ple.assign(128, 0x44); cp.tails.assign(256, 0x55); cp.dead.assign(64, 0x66); cp.block_pos.assign(8, 0x77);
+            cp.used = 1;
+            s.checkpoints.push_back(std::move(cp));
+
+            auto fill_pattern = [](ConversationBuffer& buf, size_t off, size_t len, uint32_t seed) {
+                buf.visit(off, len, [seed](uint8_t* p, size_t n, size_t at) {
+                    for (size_t i = 0; i < n; ++i) p[i] = (uint8_t) (((at + i) * 31u + seed) & 0xFFu);
+                    return true;
+                });
+            };
+            // 2 QSA layers + 1 draft layer (no pooled)
+            s.kv.resize(3);
+            for (size_t j = 0; j < 3; ++j) {
+                const bool is_qsa = j < 2;
+                auto& kv = s.kv[j];
+                kv.format = 1; kv.cells = cells; kv.heads = heads; kv.head_dim = head_dim;
+                kv.page_size = page_size; kv.pooled_rows = is_qsa ? pooled_rows : 0; kv.idx_dim = idx_dim;
+                const size_t k_tot = (size_t) cells * k_row;
+                const size_t s_tot = (size_t) cells * s_row;
+                const size_t p_tot = is_qsa ? (size_t) pooled_rows * p_row : 0;
+                if (cow_from != nullptr) {
+                    const size_t keep_k = prefix_tok * k_row;
+                    const size_t keep_s = prefix_tok * s_row;
+                    const size_t keep_p = is_qsa ? (prefix_tok / (size_t) page_size) * p_row : 0;
+                    kv = cow_from->kv[j].share_cow();
+                    kv.cells = cells; kv.pooled_rows = is_qsa ? pooled_rows : 0;
+                    kv.k.truncate_shared_prefix(keep_k); kv.k.resize_for_overwrite(k_tot);
+                    kv.v.truncate_shared_prefix(keep_k); kv.v.resize_for_overwrite(k_tot);
+                    kv.k_scale.truncate_shared_prefix(keep_s); kv.k_scale.resize_for_overwrite(s_tot);
+                    kv.v_scale.truncate_shared_prefix(keep_s); kv.v_scale.resize_for_overwrite(s_tot);
+                    if (is_qsa) { kv.pooled.truncate_shared_prefix(keep_p); kv.pooled.resize_for_overwrite(p_tot); }
+                    fill_pattern(kv.k, keep_k, k_tot - keep_k, (uint32_t) (agent_id * 100 + j * 10 + 1));
+                    fill_pattern(kv.v, keep_k, k_tot - keep_k, (uint32_t) (agent_id * 100 + j * 10 + 2));
+                    fill_pattern(kv.k_scale, keep_s, s_tot - keep_s, (uint32_t) (agent_id * 100 + j * 10 + 3));
+                    fill_pattern(kv.v_scale, keep_s, s_tot - keep_s, (uint32_t) (agent_id * 100 + j * 10 + 4));
+                    if (is_qsa) fill_pattern(kv.pooled, keep_p, p_tot - keep_p, (uint32_t) (agent_id * 100 + j * 10 + 5));
+                } else {
+                    kv.k.resize(k_tot); kv.v.resize(k_tot); kv.k_scale.resize(s_tot); kv.v_scale.resize(s_tot);
+                    if (is_qsa) kv.pooled.resize(p_tot);
+                    const size_t keep_k = prefix_tok * k_row;
+                    const size_t keep_s = prefix_tok * s_row;
+                    const size_t keep_p = is_qsa ? (prefix_tok / (size_t) page_size) * p_row : 0;
+                    fill_pattern(kv.k, 0, keep_k, (uint32_t) (j * 10 + 1));
+                    fill_pattern(kv.v, 0, keep_k, (uint32_t) (j * 10 + 2));
+                    fill_pattern(kv.k_scale, 0, keep_s, (uint32_t) (j * 10 + 3));
+                    fill_pattern(kv.v_scale, 0, keep_s, (uint32_t) (j * 10 + 4));
+                    if (is_qsa) fill_pattern(kv.pooled, 0, keep_p, (uint32_t) (j * 10 + 5));
+                    fill_pattern(kv.k, keep_k, k_tot - keep_k, (uint32_t) (agent_id * 100 + j * 10 + 1));
+                    fill_pattern(kv.v, keep_k, k_tot - keep_k, (uint32_t) (agent_id * 100 + j * 10 + 2));
+                    fill_pattern(kv.k_scale, keep_s, s_tot - keep_s, (uint32_t) (agent_id * 100 + j * 10 + 3));
+                    fill_pattern(kv.v_scale, keep_s, s_tot - keep_s, (uint32_t) (agent_id * 100 + j * 10 + 4));
+                    if (is_qsa) fill_pattern(kv.pooled, keep_p, p_tot - keep_p, (uint32_t) (agent_id * 100 + j * 10 + 5));
+                }
+            }
+            return s;
+        };
+        auto exact_equal = [](const SavedConversation& a, const SavedConversation& b) -> bool {
+            if (a.geometry != b.geometry || a.layer_lo != b.layer_lo || a.layer_hi != b.layer_hi ||
+                a.cvec != b.cvec || a.kv.size() != b.kv.size() || a.checkpoints.size() != b.checkpoints.size())
+                return false;
+#ifdef STRATA_WITH_LOOP
+            if (a.loop_key != b.loop_key) return false;
+#endif
+            auto cp_eq = [](const ConversationCheckpoint& x, const ConversationCheckpoint& y) {
+                return x.ids == y.ids && x.imgs == y.imgs && x.gdn == y.gdn && x.ple == y.ple &&
+                       x.tails == y.tails && x.dead == y.dead && x.block_pos == y.block_pos && x.used == y.used;
+            };
+            if (!cp_eq(a.live, b.live)) return false;
+            for (size_t i = 0; i < a.checkpoints.size(); ++i) if (!cp_eq(a.checkpoints[i], b.checkpoints[i])) return false;
+            for (size_t j = 0; j < a.kv.size(); ++j) {
+                const auto& x = a.kv[j]; const auto& y = b.kv[j];
+                if (x.format != y.format || x.cells != y.cells || x.heads != y.heads || x.head_dim != y.head_dim ||
+                    x.page_size != y.page_size || x.pooled_rows != y.pooled_rows || x.idx_dim != y.idx_dim ||
+                    !(x.k == y.k) || !(x.v == y.v) || !(x.k_scale == y.k_scale) ||
+                    !(x.v_scale == y.v_scale) || !(x.pooled == y.pooled))
+                    return false;
+            }
+            return true;
+        };
+
+        // 1) Bug 3: transient SessionError::memory on legacy STRSESS preserves entry & SSD file so retry succeeds!
+        {
+            ConversationSpill sp;
+            std::string e;
+            check(sp.open(droot, uint64_t(64) << 20, e), "bug3: open spill");
+            sp.set_cow_delta(false);
+            SavedConversation orig = make_agent(128, 32, 1);
+            uint64_t ser = 0;
+            check(sp.put(orig, id, e, &ser) && sp.size() == 1 && sp.longest_tokens() == 160,
+                  "bug3: spill entry and verify longest_tokens()");
+            const fs::path f = sp.find(ser)->file;
+            SessionReadLimits deny_mem;
+            deny_mem.admit = [](uint64_t, std::string& w) { w = "transient low RAM"; return false; };
+            SavedConversation out;
+            SessionStatus st{};
+            check(!sp.take_serial(ser, id, deny_mem, out, e, &st) && st.error == SessionError::memory,
+                  "bug3: admit denial reports SessionError::memory");
+            check(sp.size() == 1 && sp.find(ser).has_value() && fs::exists(f),
+                  "bug3: transient SessionError::memory preserves SSD entry AND file on disk!");
+            // Retry succeeds byte-for-byte once RAM is available!
+            SessionStatus st2{};
+            check(sp.take_serial(ser, id, {}, out, e, &st2) && st2.error == SessionError::none &&
+                  exact_equal(orig, out) && sp.size() == 0 && !fs::exists(f) && sp.longest_tokens() == 0,
+                  "bug3: retry after transient memory failure succeeds bit-for-bit and cleans up");
+            sp.close();
+        }
+
+        // 2) Layer 2 SPDLT1 delta spill + RAM-donor zero-copy CoW restore + base fallback + refcount cleanup!
+        {
+            ConversationSpill sp;
+            std::string e;
+            check(sp.open(droot, uint64_t(256) << 20, e), "delta: open spill");
+            sp.set_cow_delta(true);
+            sp.set_min_delta_prefix_tokens(4096);
+
+            // Real >=4096-token shared prefix (4096 prefix + 1024 unique suffix = 5120 tokens per agent)
+            SavedConversation ram_donor = make_agent(4096, 1024, 1);
+            SavedConversation agent_b = make_agent(4096, 1024, 2, &ram_donor);
+            SavedConversation agent_c = make_agent(4096, 1536, 3, &ram_donor);
+
+            // Park ram_donor in ConversationCache and feed prefix hints into spill (mirrors generate.cpp:22315)
+            ConversationCache ram_cache(uint64_t(256) << 20, 8);
+            uint64_t donor_serial = 0;
+            check(ram_cache.put(SavedConversation(ram_donor), 0, &donor_serial), "delta: park RAM donor");
+            sp.update_prefix_hints(spill_collect_prefix_hints(ram_cache, agent_b.live.ids, agent_b.live.imgs, agent_b.cvec
+#ifdef STRATA_WITH_LOOP
+                                                              , agent_b.loop_key
+#endif
+                                                              ));
+
+            uint64_t ser_b = 0, ser_c = 0;
+            check(sp.put(agent_b, id, e, &ser_b) && ser_b != 0, "delta: spill agent_b creates base + delta");
+            const auto info_b = sp.delta_info(ser_b);
+            check(info_b && info_b->is_delta && info_b->spec.base_tokens == 4096 &&
+                  sp.base_count() == 1 && sp.base_refcount(info_b->base_id) == 1,
+                  "delta: agent_b stored as SPDLT1 delta with refcount=1 base");
+            check(info_b->delta_bytes < agent_b.bytes() / 2,
+                  "delta: compact delta file is <50% of full snapshot size");
+
+            // Spill agent_c -> MUST reuse the existing prefix-<base_id>.base (base_count stays 1, refcount becomes 2!)
+            const uint64_t used_before_c = sp.bytes();
+            check(sp.put(agent_c, id, e, &ser_c) && ser_c != 0, "delta: spill agent_c reuses existing base");
+            const auto info_c = sp.delta_info(ser_c);
+            check(info_c && info_c->is_delta && info_c->base_id == info_b->base_id &&
+                  sp.base_count() == 1 && sp.base_refcount(info_b->base_id) == 2,
+                  "delta: agent_c reuses identical base without rewriting it (refcount=2)");
+            check(sp.bytes() - used_before_c == info_c->delta_bytes,
+                  "delta: second delta only charges delta_bytes to SSD budget");
+            check(sp.longest_tokens() == 5632, "delta: longest_tokens tracks longest delta entry (5632)");
+
+            // Transient SessionError::memory on delta restore MUST preserve both .delta and .base!
+            {
+                SessionReadLimits deny;
+                deny.admit = [](uint64_t, std::string& w) { w = "low RAM"; return false; };
+                SavedConversation dummy;
+                SessionStatus st{};
+                check(!sp.take_serial(ser_b, id, deny, dummy, e, &st) && st.error == SessionError::memory &&
+                      sp.find(ser_b).has_value() && sp.base_refcount(info_b->base_id) == 2,
+                      "delta: transient SessionError::memory preserves delta entry, file, and base refcount");
+            }
+
+            // Fast path: find verified RAM donor in ram_cache & zero-copy CoW restore agent_b!
+            SavedConversation donor_view;
+            const uint64_t found_donor = spill_find_ram_cow_donor(ram_cache, *info_b, donor_view);
+            check(found_donor == donor_serial, "delta: spill_find_ram_cow_donor locates exact verified RAM donor");
+
+            uint64_t admitted_need_fast = 0;
+            SessionReadLimits fast_lim;
+            fast_lim.admit = [&](uint64_t need, std::string&) { admitted_need_fast = need; return true; };
+            SavedConversation restored_b;
+            SessionStatus st_b{};
+            bool used_cow = false;
+            check(sp.take_serial(ser_b, id, fast_lim, restored_b, e, &st_b, &donor_view, &used_cow) &&
+                  st_b.error == SessionError::none && used_cow,
+                  "delta: RAM-donor CoW fast-path restore succeeds");
+            check(admitted_need_fast == session_read_peak_bytes(info_b->delta_bytes) &&
+                  admitted_need_fast < session_read_peak_bytes(info_b->base_bytes + info_b->delta_bytes),
+                  "delta: RAM-donor fast path admits ONLY delta peak RAM (not base + delta)");
+            check(exact_equal(agent_b, restored_b),
+                  "delta: RAM-donor CoW restored SavedConversation is 100% bit-exact across every KV/GDN/checkpoint/token buffer");
+            check(restored_b.kv[0].k.has_shared_segments() && restored_b.kv[0].v.has_shared_segments(),
+                  "delta: RAM-donor fast path shares prefix KV segments zero-copy via CoW");
+            // Verify zero-copy pointer identity on segment 0 against donor_view!
+            const void* donor_seg0 = nullptr; const void* rest_seg0 = nullptr;
+            donor_view.kv[0].k.visit_segments([&](const void* p, size_t, bool) { if (!donor_seg0) donor_seg0 = p; });
+            restored_b.kv[0].k.visit_segments([&](const void* p, size_t, bool) { if (!rest_seg0) rest_seg0 = p; });
+            check(donor_seg0 != nullptr && donor_seg0 == rest_seg0,
+                  "delta: restored buffer segment 0 shares exact physical address with RAM donor (0 copy!)");
+            check(sp.base_count() == 1 && sp.base_refcount(info_b->base_id) == 1,
+                  "delta: taking agent_b drops base refcount 2->1 and keeps base alive for agent_c");
+
+            // Corrupted donor prefix test: flipping 1 bit in donor MUST reject donor via prefix_hash64 and seamlessly fall back to .base!
+            SavedConversation bad_donor = make_agent(4096, 1024, 1);
+            bad_donor.kv[1].v.visit(1024, 1, [](uint8_t* p, size_t, size_t) { p[0] ^= 0x01; return true; });
+            uint64_t admitted_need_fallback = 0;
+            SessionReadLimits fb_lim;
+            fb_lim.admit = [&](uint64_t need, std::string&) { admitted_need_fallback = need; return true; };
+            SavedConversation restored_c;
+            SessionStatus st_c{};
+            bool used_cow_c = true;
+            const fs::path base_path = sp.dir() / ("prefix-" + std::to_string(info_c->base_id) + ".base");
+            check(fs::exists(base_path), "delta: base file exists before last delta is taken");
+            check(sp.take_serial(ser_c, id, fb_lim, restored_c, e, &st_c, &bad_donor, &used_cow_c) &&
+                  st_c.error == SessionError::none && !used_cow_c,
+                  "delta: corrupted RAM donor fails prefix_hash64 check and seamlessly falls back to SSD base!");
+            check(admitted_need_fallback == session_read_peak_bytes(info_c->base_bytes + info_c->delta_bytes),
+                  "delta: base fallback admits base + delta peak RAM");
+            check(exact_equal(agent_c, restored_c) && !restored_c.kv[0].k.has_shared_segments(),
+                  "delta: base fallback produces 100% bit-exact SavedConversation");
+            check(sp.size() == 0 && sp.base_count() == 0 && sp.bytes() == 0 && !fs::exists(base_path),
+                  "delta: last delta taken drops base refcount to 0, unlinks .base file, and zeros SSD budget!");
+
+            // Verify M2 VA host_cells safety check on delta-restored image
+            struct FakeState { int64_t host_cells = 0; } draft_st;
+            struct FakeSess { int qsa_ord0 = 0, qsa_alloc = 2; FakeState qsa_states[2]; } fake_ss;
+            fake_ss.qsa_states[0].host_cells = restored_c.kv[0].cells;
+            fake_ss.qsa_states[1].host_cells = restored_c.kv[1].cells;
+            draft_st.host_cells = restored_c.kv[2].cells;
+            check(conversation_restore_backed(restored_c, fake_ss, &draft_st, e),
+                  "M2 VA safety: delta-restored image passes conversation_restore_backed when host_cells covers cells");
+            fake_ss.qsa_states[1].host_cells = restored_c.kv[1].cells - 4;
+            check(!conversation_restore_backed(restored_c, fake_ss, &draft_st, e),
+                  "M2 VA safety: delta-restored image rejected when host_cells < cells");
+
+            sp.close();
+        }
+
+        // 3) Persistent mode SPM3 restart adoption for delta + base files
+        {
+            const fs::path proot = droot / "persist";
+            SavedConversation a = make_agent(4096, 512, 10);
+            SavedConversation b = make_agent(4096, 768, 11, &a);
+            uint64_t bid = 0;
+            {
+                ConversationSpill sp;
+                std::string e;
+                size_t ad = 0;
+                check(sp.open(proot, uint64_t(256) << 20, e, nullptr, &id, &ad) && sp.persistent(), "persist-delta: open");
+                sp.set_cow_delta(true);
+                sp.set_min_delta_prefix_tokens(4096);
+                ConversationCache rc(uint64_t(256) << 20, 4);
+                rc.put(SavedConversation(a));
+                sp.update_prefix_hints(spill_collect_prefix_hints(rc, b.live.ids, b.live.imgs, b.cvec
+#ifdef STRATA_WITH_LOOP
+                                                                  , b.loop_key
+#endif
+                                                                  ));
+                uint64_t s1 = 0, s2 = 0;
+                check(sp.put(a, id, e, &s1) && sp.put(b, id, e, &s2) && sp.base_count() == 1, "persist-delta: write 2 deltas sharing 1 base");
+                bid = sp.delta_info(s1)->base_id;
+                check(sp.base_refcount(bid) == 2, "persist-delta: refcount=2 before close");
+            }
+            {
+                ConversationSpill sp;
+                std::string e;
+                size_t ad = 0;
+                check(sp.open(proot, uint64_t(256) << 20, e, nullptr, &id, &ad) && ad == 2 && sp.size() == 2 &&
+                      sp.base_count() == 1 && sp.base_refcount(bid) == 2,
+                      "persist-delta: restart adopts both SPM3 delta entries and shared base with refcount=2");
+                auto m = sp.best(std::vector<int32_t>(b.live.ids.begin(), b.live.ids.end()), b.live.imgs, b.cvec
+#ifdef STRATA_WITH_LOOP
+                                 , b.loop_key
+#endif
+                                 );
+                std::vector<int32_t> prompt_b = b.live.ids; prompt_b.push_back(999999);
+                m = sp.best(prompt_b, b.live.imgs, b.cvec
+#ifdef STRATA_WITH_LOOP
+                            , b.loop_key
+#endif
+                            );
+                SavedConversation out_b;
+                check(m.tokens == (int64_t) b.live.ids.size() && sp.take_serial(m.serial, id, {}, out_b, e) &&
+                      exact_equal(b, out_b) && sp.size() == 2 && sp.base_refcount(bid) == 2,
+                      "persist-delta: adopted delta reads back bit-for-bit after restart and stays in persistent tier");
+            }
+        }
+        fs::remove_all(droot, ec);
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

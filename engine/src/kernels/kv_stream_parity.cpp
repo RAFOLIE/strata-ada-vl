@@ -685,6 +685,697 @@ bool run_elastic_ladder() {
     dfree(scratch); dfree(out_ref); dfree(out_str);
     return bad == 0;
 }
+
+// P1-2C: Deterministic parity test for kv_stream_invalidate_from (selective prefix-preserving invalidation).
+// Validates that invalidating [from_block, n_blocks) preserves all hot prefix slots [0, from_block), epoch,
+// hand, and elastic active_slots, zeroes only invalidated slots, hits prefix with 0 misses, re-fetches new
+// suffix with 0-ULP bitwise parity, and handles boundary cases (from_block >= n_blocks and from_block == 0).
+bool run_invalidate_from_test() {
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t n_blocks = 4096, max_slots = 2048;
+    const int active_slots = 1536;   // 6,144 tokens fit in active_slots while [1536, 2048) stays unmapped/empty
+    const int64_t N = (int64_t) active_slots * 4;   // 6,144 cells = 1,536 blocks
+    const int32_t from_block = 1024;                // shared prefix [0, 4096), divergent suffix [4096, 6144)
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    constexpr int MAX_NQ = 4;
+    const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
+    const int64_t page_rows = H * s.page_size;
+
+    cudaStream_t cs = nullptr;
+    ck(cudaStreamCreate(&cs), "inv stream");
+
+    Pools ref_a, ref_b, slots;
+    ref_a.alloc(n_blocks, s, k::kKvInt8, false);
+    ref_b.alloc(n_blocks, s, k::kKvInt8, false);
+    slots.alloc(max_slots, s, k::kKvInt8, false);
+
+    k::KvHostPools host_p{};
+    std::vector<void*> host_allocs;
+    auto halloc_tracked = [&](size_t bytes) -> void* {
+        void* h = nullptr;
+        void* d = nullptr;
+        ck(cudaHostAlloc(&h, bytes + 64, cudaHostAllocMapped), "inv hostalloc");
+        std::memset(h, 0, bytes + 64);
+        ck(cudaHostGetDevicePointer(&d, h, 0), "inv devptr");
+        host_allocs.push_back(h);
+        return d;
+    };
+    const size_t hrows = (size_t) n_blocks * page_rows;
+    host_p.k_q = (int8_t*) halloc_tracked(hrows * (size_t) D);
+    host_p.v_q = (int8_t*) halloc_tracked(hrows * (size_t) D);
+    host_p.k_scale = (uint16_t*) halloc_tracked(hrows * (size_t) (D / k::KV_Q8_GROUP) * 2);
+    host_p.v_scale = (uint16_t*) halloc_tracked(hrows * (size_t) (D / k::KV_Q8_GROUP) * 2);
+
+    int32_t* ident = dalloc<int32_t>(n_blocks);
+    {
+        std::vector<int32_t> t((size_t) n_blocks);
+        for (int64_t i = 0; i < n_blocks; ++i) t[(size_t) i] = (int32_t) i;
+        ck(cudaMemcpy(ident, t.data(), (size_t) n_blocks * 4, cudaMemcpyHostToDevice), "inv ident");
+    }
+
+    k::KvStreamMap m;
+    m.page_table = dalloc<int32_t>(n_blocks);
+    m.slot_block = dalloc<int32_t>(max_slots);
+    m.slot_stamp = dalloc<int32_t>(max_slots);
+    m.slot_ref = dalloc<int32_t>(max_slots);
+    m.miss_block = dalloc<int32_t>(max_slots);
+    m.miss_slot = dalloc<int32_t>(max_slots);
+    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+    m.n_blocks = n_blocks;
+    m.n_slots = max_slots;
+
+    k::kv_stream_set_active_slots(m, active_slots, cs);
+    k::kv_stream_reset(m, cs);
+    ck(cudaStreamSynchronize(cs), "inv init sync");
+
+    constexpr int CHUNK = 1024;
+    float* d_kc = dalloc<float>((size_t) CHUNK * H * D);
+    float* d_vc = dalloc<float>((size_t) CHUNK * H * D);
+    int32_t* d_app_steps = dalloc<int32_t>((size_t) CHUNK * k::kStepCount);
+    int32_t* ids = dalloc<int32_t>((size_t) MAX_NQ * cap);
+    int32_t* steps = dalloc<int32_t>((size_t) MAX_NQ * k::kStepCount);
+    float* q = dalloc<float>((size_t) MAX_NQ * NH * D);
+    const uint64_t scr = k::qsa_decode_attn_scratch_floats(cap, s);
+    float* scratch = dalloc<float>((size_t) MAX_NQ * scr);
+    float* out_ref = dalloc<float>((size_t) MAX_NQ * NH * D);
+    float* out_str = dalloc<float>((size_t) MAX_NQ * NH * D);
+
+    std::vector<float> hkc((size_t) CHUNK * H * D), hvc((size_t) CHUNK * H * D);
+    std::vector<int32_t> happ((size_t) CHUNK * k::kStepCount);
+    std::vector<float> hq((size_t) MAX_NQ * NH * D), a((size_t) MAX_NQ * NH * D), b2((size_t) MAX_NQ * NH * D);
+    std::vector<int32_t> pt((size_t) n_blocks), sb((size_t) max_slots), ss_arr((size_t) max_slots),
+        sr_arr((size_t) max_slots), ctl(k::kKvCtlInts);
+
+    uint32_t xs = 0x12345678u;
+    auto next_f = [&]() -> float {
+        xs ^= xs << 13;
+        xs ^= xs >> 17;
+        xs ^= xs << 5;
+        return (float) ((int32_t) (xs & 0xFFFFu) - 32768) * (1.0f / 8192.0f);
+    };
+
+    auto append_range = [&](int64_t pos_begin, int64_t pos_end, Pools* dst_ref, Pools* dst_ref2, bool write_host) {
+        const int cur_stride = (int) (H * D);
+        for (int64_t p = pos_begin; p < pos_end; p += CHUNK) {
+            const int n_tok = (int) std::min<int64_t>(CHUNK, pos_end - p);
+            for (int t = 0; t < n_tok; ++t) {
+                const int64_t pos = p + t;
+                const float sc = (pos % 19 == 0) ? 16.0f : 1.0f;
+                for (int64_t j = 0; j < H * D; ++j) {
+                    hkc[(size_t) t * H * D + (size_t) j] = next_f() * sc;
+                    hvc[(size_t) t * H * D + (size_t) j] = next_f();
+                }
+                happ[(size_t) t * 4 + 0] = (int32_t) pos;
+                happ[(size_t) t * 4 + 1] = (int32_t) (pos + 1);
+                happ[(size_t) t * 4 + 2] = (int32_t) ((pos + 1) / 4);
+                happ[(size_t) t * 4 + 3] = 0;
+            }
+            ck(cudaMemcpyAsync(d_kc, hkc.data(), (size_t) n_tok * H * D * 4, cudaMemcpyHostToDevice, cs), "inv k");
+            ck(cudaMemcpyAsync(d_vc, hvc.data(), (size_t) n_tok * H * D * 4, cudaMemcpyHostToDevice, cs), "inv v");
+            ck(cudaMemcpyAsync(d_app_steps, happ.data(), (size_t) n_tok * 16, cudaMemcpyHostToDevice, cs), "inv st");
+            if (dst_ref)
+                k::kv_append_q8_steps(dst_ref->p.k_q, dst_ref->p.v_q, dst_ref->p.k_scale, dst_ref->p.v_scale, ident,
+                                      d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, n_tok, s, cs, nullptr);
+            if (dst_ref2)
+                k::kv_append_q8_steps(dst_ref2->p.k_q, dst_ref2->p.v_q, dst_ref2->p.k_scale, dst_ref2->p.v_scale, ident,
+                                      d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, n_tok, s, cs, nullptr);
+            if (write_host)
+                k::kv_append_q8_steps(slots.p.k_q, slots.p.v_q, slots.p.k_scale, slots.p.v_scale, m.page_table,
+                                      d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, n_tok, s, cs, &host_p);
+        }
+        ck(cudaStreamSynchronize(cs), "inv append sync");
+    };
+
+    // Shared prefix [0, 4096) goes into ref_a, ref_b, and host.
+    append_range(0, (int64_t) from_block * 4, &ref_a, &ref_b, true);
+    // Session A suffix [4096, 6144) goes into ref_a and host.
+    append_range((int64_t) from_block * 4, N, &ref_a, nullptr, true);
+
+    int bad = 0;
+    auto check_query = [&](const std::vector<std::vector<int32_t>>& block_lists, const Pools& ref_pool,
+                           const char* tag) {
+        const int n_q = (int) block_lists.size();
+        std::vector<int32_t> hids((size_t) n_q * cap, 0), hst((size_t) n_q * 4, 0);
+        for (int t = 0; t < n_q; ++t) {
+            std::vector<int32_t> blks = block_lists[(size_t) t];
+            std::sort(blks.begin(), blks.end());
+            blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
+            std::vector<int32_t> sel;
+            sel.reserve(blks.size() * 4);
+            for (int32_t bk : blks) {
+                for (int i = 0; i < 4; ++i) {
+                    const int64_t c = (int64_t) bk * 4 + i;
+                    if (c < N && (int64_t) sel.size() < cap) sel.push_back((int32_t) c);
+                }
+            }
+            std::copy(sel.begin(), sel.end(), hids.begin() + (size_t) t * cap);
+            hst[(size_t) t * 4 + 0] = (int32_t) (N - 1);
+            hst[(size_t) t * 4 + 1] = (int32_t) N;
+            hst[(size_t) t * 4 + 2] = (int32_t) (N / 4);
+            hst[(size_t) t * 4 + 3] = (int32_t) sel.size();
+        }
+        for (int64_t i = 0; i < (int64_t) n_q * NH * D; ++i) hq[(size_t) i] = next_f();
+        ck(cudaMemcpyAsync(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice, cs), "inv ids");
+        ck(cudaMemcpyAsync(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice, cs), "inv steps");
+        ck(cudaMemcpyAsync(q, hq.data(), (size_t) n_q * NH * D * 4, cudaMemcpyHostToDevice, cs), "inv q");
+        k::qsa_decode_attn_batch(q, ref_pool.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, cs);
+        k::kv_stream_resolve(m, slots.attn(m.page_table), host_p, k::kKvInt8, ids, steps, n_q, cap, s, cs);
+        k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, cs);
+        ck(cudaStreamSynchronize(cs), "inv query sync");
+        ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "inv a");
+        ck(cudaMemcpy(b2.data(), out_str, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "inv b");
+        if (std::memcmp(a.data(), b2.data(), (size_t) n_q * NH * D * 4) != 0) {
+            if (bad++ < 10) std::fprintf(stderr, "  invalidate_from %s: bitwise attention mismatch\n", tag);
+        }
+    };
+
+    auto verify_bijection = [&](const char* tag, int64_t* resident_out = nullptr) {
+        ck(cudaMemcpy(pt.data(), m.page_table, (size_t) n_blocks * 4, cudaMemcpyDeviceToHost), "inv pt");
+        ck(cudaMemcpy(sb.data(), m.slot_block, (size_t) max_slots * 4, cudaMemcpyDeviceToHost), "inv sb");
+        ck(cudaMemcpy(ss_arr.data(), m.slot_stamp, (size_t) max_slots * 4, cudaMemcpyDeviceToHost), "inv ss");
+        ck(cudaMemcpy(sr_arr.data(), m.slot_ref, (size_t) max_slots * 4, cudaMemcpyDeviceToHost), "inv sr");
+        ck(cudaMemcpy(ctl.data(), m.ctl, (size_t) k::kKvCtlInts * 4, cudaMemcpyDeviceToHost), "inv ctl");
+        if (ctl[k::kKvCtlActiveSlots] != active_slots) {
+            if (bad++ < 10) std::fprintf(stderr, "  invalidate_from %s: active_slots=%d != %d\n",
+                                         tag, ctl[k::kKvCtlActiveSlots], active_slots);
+        }
+        if (ctl[3] != 0) {
+            if (bad++ < 10) std::fprintf(stderr, "  invalidate_from %s: overflow=%d\n", tag, ctl[3]);
+        }
+        int64_t res = 0;
+        for (int64_t bk = 0; bk < n_blocks; ++bk) {
+            const int32_t sl = pt[(size_t) bk];
+            if (sl < -1 || sl >= active_slots || (sl >= 0 && sb[(size_t) sl] != bk)) {
+                if (bad++ < 10) std::fprintf(stderr, "  invalidate_from %s: pt[%lld]=%d invalid\n", tag, (long long) bk, sl);
+                break;
+            }
+            if (sl >= 0) ++res;
+        }
+        for (int64_t sl = 0; sl < max_slots; ++sl) {
+            const int32_t bk = sb[(size_t) sl];
+            if (sl >= active_slots && bk != -1) {
+                if (bad++ < 10) std::fprintf(stderr, "  invalidate_from %s: slot %lld above active=%d has bk=%d\n",
+                                             tag, (long long) sl, active_slots, bk);
+                break;
+            }
+            if (bk < -1 || bk >= n_blocks || (bk >= 0 && pt[(size_t) bk] != sl)) {
+                if (bad++ < 10) std::fprintf(stderr, "  invalidate_from %s: sb[%lld]=%d mismatch\n", tag, (long long) sl, bk);
+                break;
+            }
+        }
+        if (resident_out) *resident_out = res;
+    };
+
+    auto range_blocks = [](int32_t b0, int32_t cnt) {
+        std::vector<int32_t> v((size_t) cnt);
+        for (int32_t i = 0; i < cnt; ++i) v[(size_t) i] = b0 + i;
+        return v;
+    };
+
+    // Load all 1,536 blocks of Session A into VRAM slots.
+    check_query({range_blocks(0, 512), range_blocks(512, 512), range_blocks(1024, 512)}, ref_a, "load_session_a");
+    int64_t res0 = 0;
+    verify_bijection("session_a_loaded", &res0);
+    if (res0 != active_slots) {
+        std::fprintf(stderr, "  invalidate_from: expected %d resident, got %lld\n", active_slots, (long long) res0);
+        ++bad;
+    }
+
+    const std::vector<int32_t> pt_before = pt, sb_before = sb, ss_before = ss_arr, sr_before = sr_arr, ctl_before = ctl;
+
+    // Simulate agent switch: overwrite ONLY suffix [from_block*4, N) in host + ref_b (do NOT touch VRAM slots).
+    // Temporarily pass a host-only page table (all -1) so kv_append_q8_steps writes host_p without touching VRAM slots.
+    int32_t* all_neg1 = dalloc<int32_t>(n_blocks);
+    ck(cudaMemsetAsync(all_neg1, 0xFF, (size_t) n_blocks * 4, cs), "inv all_neg1");
+    {
+        const int cur_stride = (int) (H * D);
+        for (int64_t p = (int64_t) from_block * 4; p < N; p += CHUNK) {
+            const int n_tok = (int) std::min<int64_t>(CHUNK, N - p);
+            for (int t = 0; t < n_tok; ++t) {
+                const int64_t pos = p + t;
+                for (int64_t j = 0; j < H * D; ++j) {
+                    hkc[(size_t) t * H * D + (size_t) j] = next_f() * 3.5f + 0.25f;
+                    hvc[(size_t) t * H * D + (size_t) j] = next_f() * -2.0f - 0.1f;
+                }
+                happ[(size_t) t * 4 + 0] = (int32_t) pos;
+                happ[(size_t) t * 4 + 1] = (int32_t) (pos + 1);
+                happ[(size_t) t * 4 + 2] = (int32_t) ((pos + 1) / 4);
+                happ[(size_t) t * 4 + 3] = 0;
+            }
+            ck(cudaMemcpyAsync(d_kc, hkc.data(), (size_t) n_tok * H * D * 4, cudaMemcpyHostToDevice, cs), "inv kb");
+            ck(cudaMemcpyAsync(d_vc, hvc.data(), (size_t) n_tok * H * D * 4, cudaMemcpyHostToDevice, cs), "inv vb");
+            ck(cudaMemcpyAsync(d_app_steps, happ.data(), (size_t) n_tok * 16, cudaMemcpyHostToDevice, cs), "inv stb");
+            k::kv_append_q8_steps(ref_b.p.k_q, ref_b.p.v_q, ref_b.p.k_scale, ref_b.p.v_scale, ident,
+                                  d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, n_tok, s, cs, nullptr);
+            k::kv_append_q8_steps(slots.p.k_q, slots.p.v_q, slots.p.k_scale, slots.p.v_scale, all_neg1,
+                                  d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, n_tok, s, cs, &host_p);
+        }
+        ck(cudaStreamSynchronize(cs), "inv suffix b sync");
+    }
+
+    // Selective prefix-preserving invalidation from block 1024 onward.
+    k::kv_stream_invalidate_from(m, from_block, cs);
+    ck(cudaStreamSynchronize(cs), "inv sync");
+
+    int64_t res_after = 0;
+    verify_bijection("after_invalidate_1024", &res_after);
+    if (res_after != from_block) {
+        std::fprintf(stderr, "  invalidate_from: expected %d resident after invalidate_from(%d), got %lld\n",
+                     from_block, from_block, (long long) res_after);
+        ++bad;
+    }
+    if (ctl[0] != ctl_before[0] || ctl[1] != ctl_before[1] || ctl[k::kKvCtlActiveSlots] != active_slots) {
+        std::fprintf(stderr, "  invalidate_from: metadata changed epoch %d->%d hand %d->%d active %d->%d\n",
+                     ctl_before[0], ctl[0], ctl_before[1], ctl[1], active_slots, ctl[k::kKvCtlActiveSlots]);
+        ++bad;
+    }
+    for (int32_t bk = 0; bk < from_block; ++bk) {
+        const int32_t sl = pt[(size_t) bk];
+        if (sl != pt_before[(size_t) bk] || sl < 0 || sb[(size_t) sl] != bk ||
+            ss_arr[(size_t) sl] != ss_before[(size_t) sl] || sr_arr[(size_t) sl] != sr_before[(size_t) sl]) {
+            if (bad++ < 10) std::fprintf(stderr, "  invalidate_from: hot prefix block %d disturbed (sl %d -> %d)\n",
+                                         bk, pt_before[(size_t) bk], sl);
+            break;
+        }
+    }
+    for (int64_t bk = from_block; bk < n_blocks; ++bk) {
+        if (pt[(size_t) bk] != -1) {
+            if (bad++ < 10) std::fprintf(stderr, "  invalidate_from: suffix block %lld still mapped to %d\n",
+                                         (long long) bk, pt[(size_t) bk]);
+            break;
+        }
+    }
+    for (int64_t sl = 0; sl < max_slots; ++sl) {
+        if (sb_before[(size_t) sl] >= from_block) {
+            if (sb[(size_t) sl] != -1 || ss_arr[(size_t) sl] != -1 || sr_arr[(size_t) sl] != 0) {
+                if (bad++ < 10) std::fprintf(stderr, "  invalidate_from: freed slot %lld metadata dirty (sb=%d ss=%d sr=%d)\n",
+                                             (long long) sl, sb[(size_t) sl], ss_arr[(size_t) sl], sr_arr[(size_t) sl]);
+                break;
+            }
+        }
+    }
+
+    // 1) Prefix-only query MUST incur 0 misses and match ref_b bitwise.
+    {
+        const uint64_t m0 = k::kv_stream_counters(m).misses;
+        check_query({range_blocks(0, 512), range_blocks(512, 512)}, ref_b, "prefix_hot_hit");
+        const uint64_t m1 = k::kv_stream_counters(m).misses;
+        if (m1 != m0) {
+            std::fprintf(stderr, "  invalidate_from: hot prefix missed (%llu -> %llu)\n",
+                         (unsigned long long) m0, (unsigned long long) m1);
+            ++bad;
+        }
+    }
+
+    // 2) Mixed prefix + Session B suffix queries MUST fetch suffix cleanly and match ref_b bitwise.
+    {
+        const uint64_t m0 = k::kv_stream_counters(m).misses;
+        std::vector<int32_t> mix1 = range_blocks(0, 256);
+        std::vector<int32_t> s1 = range_blocks(1024, 256);
+        mix1.insert(mix1.end(), s1.begin(), s1.end());
+        std::vector<int32_t> mix2 = range_blocks(768, 256);
+        std::vector<int32_t> s2 = range_blocks(1280, 256);
+        mix2.insert(mix2.end(), s2.begin(), s2.end());
+        check_query({mix1, mix2}, ref_b, "mixed_prefix_suffix_b");
+        const uint64_t m1 = k::kv_stream_counters(m).misses;
+        if (m1 != m0 + 512) {
+            std::fprintf(stderr, "  invalidate_from: expected +512 suffix misses, got +%llu\n",
+                         (unsigned long long) (m1 - m0));
+            ++bad;
+        }
+        verify_bijection("post_suffix_b_resolve");
+    }
+
+    // 3) Boundary no-op: from_block >= n_blocks preserves all 1,536 resident blocks.
+    {
+        k::kv_stream_invalidate_from(m, (int32_t) n_blocks, cs);
+        ck(cudaStreamSynchronize(cs), "inv noop sync");
+        int64_t res_noop = 0;
+        verify_bijection("noop_from_nblocks", &res_noop);
+        if (res_noop != active_slots) {
+            std::fprintf(stderr, "  invalidate_from(n_blocks): resident changed to %lld\n", (long long) res_noop);
+            ++bad;
+        }
+    }
+
+    // 4) Full clear: from_block == 0 invalidates every occupied slot while preserving epoch and active_slots.
+    {
+        const int32_t epoch_before = ctl[0];
+        k::kv_stream_invalidate_from(m, 0, cs);
+        ck(cudaStreamSynchronize(cs), "inv zero sync");
+        int64_t res_zero = 0;
+        verify_bijection("clear_from_0", &res_zero);
+        if (res_zero != 0 || ctl[0] != epoch_before || ctl[k::kKvCtlActiveSlots] != active_slots) {
+            std::fprintf(stderr, "  invalidate_from(0): res=%lld epoch=%d(want %d) active=%d\n",
+                         (long long) res_zero, ctl[0], epoch_before, ctl[k::kKvCtlActiveSlots]);
+            ++bad;
+        }
+        check_query({range_blocks(0, 256), range_blocks(1024, 256)}, ref_b, "post_clear_0");
+        verify_bijection("post_clear_0_resolve");
+    }
+
+    std::printf("  invalidate_from (prefix 1024/1536 active_slots=%d): %d failures\n", active_slots, bad);
+
+    ck(cudaStreamDestroy(cs), "inv destroy stream");
+    auto dfree = [](void* p) { if (p) cudaFree(p); };
+    dfree(ref_a.p.k_q); dfree(ref_a.p.v_q); dfree(ref_a.p.k_scale); dfree(ref_a.p.v_scale);
+    dfree(ref_b.p.k_q); dfree(ref_b.p.v_q); dfree(ref_b.p.k_scale); dfree(ref_b.p.v_scale);
+    dfree(slots.p.k_q); dfree(slots.p.v_q); dfree(slots.p.k_scale); dfree(slots.p.v_scale);
+    for (void* h : host_allocs) cudaFreeHost(h);
+    dfree(ident); dfree(all_neg1);
+    dfree(m.page_table); dfree(m.slot_block); dfree(m.slot_stamp); dfree(m.slot_ref);
+    dfree(m.miss_block); dfree(m.miss_slot); dfree(m.ctl);
+    dfree(d_kc); dfree(d_vc); dfree(d_app_steps); dfree(ids); dfree(steps); dfree(q);
+    dfree(scratch); dfree(out_ref); dfree(out_str);
+    return bad == 0;
+}
+
+// P1-3A: 256K (32K slots / 64K blocks) Sink + Recency 2-Phase CLOCK Eviction Protection parity test.
+// Proves: (a) sink [0, 1024) and recency [63487, 65535] blocks survive a 51,200-block (>1.5x VRAM) eviction storm
+// with 0 misses on re-query while control (protection off) evicts them, (b) Phase 2 fallback guarantees termination
+// and 0 overflow even under adversarial requests where 0 unprotected slots remain (both power-of-2 8192 and
+// non-power-of-2 5000 active_slots), (c) bit-exact 0-ULP host/VRAM KV attention parity throughout.
+bool run_sink_recency_test() {
+    struct ProtectReset {
+        ~ProtectReset() { k::kv_stream_set_protect(-1, -1); }
+    } protect_reset;
+
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t N = 262144;            // 256K tokens
+    const int64_t n_blocks = N / 4;      // 65,536 blocks (64K)
+    const int64_t n_slots = 32768;       // 32K VRAM slots
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    constexpr int MAX_NQ = 16;
+    const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
+    const int64_t page_rows = H * s.page_size;
+
+    cudaStream_t cs = nullptr;
+    ck(cudaStreamCreate(&cs), "sr stream");
+
+    Pools ref, slots;
+    ref.alloc(n_blocks, s, k::kKvInt8, false);
+    slots.alloc(n_slots, s, k::kKvInt8, false);
+
+    k::KvHostPools host_p{};
+    std::vector<void*> host_allocs;
+    auto halloc_tracked = [&](size_t bytes) -> void* {
+        void* h = nullptr;
+        void* d = nullptr;
+        ck(cudaHostAlloc(&h, bytes + 64, cudaHostAllocMapped), "sr hostalloc");
+        std::memset(h, 0, bytes + 64);
+        ck(cudaHostGetDevicePointer(&d, h, 0), "sr devptr");
+        host_allocs.push_back(h);
+        return d;
+    };
+    const size_t hrows = (size_t) n_blocks * page_rows;
+    host_p.k_q = (int8_t*) halloc_tracked(hrows * (size_t) D);
+    host_p.v_q = (int8_t*) halloc_tracked(hrows * (size_t) D);
+    host_p.k_scale = (uint16_t*) halloc_tracked(hrows * (size_t) (D / k::KV_Q8_GROUP) * 2);
+    host_p.v_scale = (uint16_t*) halloc_tracked(hrows * (size_t) (D / k::KV_Q8_GROUP) * 2);
+
+    int32_t* ident = dalloc<int32_t>(n_blocks);
+    int32_t* all_neg1 = dalloc<int32_t>(n_blocks);
+    {
+        std::vector<int32_t> t((size_t) n_blocks);
+        for (int64_t i = 0; i < n_blocks; ++i) t[(size_t) i] = (int32_t) i;
+        ck(cudaMemcpy(ident, t.data(), (size_t) n_blocks * 4, cudaMemcpyHostToDevice), "sr ident");
+        ck(cudaMemset(all_neg1, 0xFF, (size_t) n_blocks * 4), "sr neg1");
+    }
+
+    k::KvStreamMap m;
+    m.page_table = dalloc<int32_t>(n_blocks);
+    m.slot_block = dalloc<int32_t>(n_slots);
+    m.slot_stamp = dalloc<int32_t>(n_slots);
+    m.slot_ref = dalloc<int32_t>(n_slots);
+    m.miss_block = dalloc<int32_t>(n_slots);
+    m.miss_slot = dalloc<int32_t>(n_slots);
+    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+    m.n_blocks = n_blocks;
+    m.n_slots = n_slots;
+
+    constexpr int CHUNK = 4096;
+    float* d_kc = dalloc<float>((size_t) CHUNK * H * D);
+    float* d_vc = dalloc<float>((size_t) CHUNK * H * D);
+    int32_t* d_app_steps = dalloc<int32_t>((size_t) CHUNK * k::kStepCount);
+    int32_t* ids = dalloc<int32_t>((size_t) MAX_NQ * cap);
+    int32_t* steps = dalloc<int32_t>((size_t) MAX_NQ * k::kStepCount);
+    float* q = dalloc<float>((size_t) MAX_NQ * NH * D);
+    const uint64_t scr = k::qsa_decode_attn_scratch_floats(cap, s);
+    float* scratch = dalloc<float>((size_t) MAX_NQ * scr);
+    float* out_ref = dalloc<float>((size_t) MAX_NQ * NH * D);
+    float* out_str = dalloc<float>((size_t) MAX_NQ * NH * D);
+
+    std::vector<float> hkc((size_t) CHUNK * H * D), hvc((size_t) CHUNK * H * D);
+    std::vector<int32_t> happ((size_t) CHUNK * k::kStepCount);
+    std::vector<float> hq((size_t) MAX_NQ * NH * D), a((size_t) MAX_NQ * NH * D), b2((size_t) MAX_NQ * NH * D);
+    std::vector<int32_t> pt((size_t) n_blocks), sb((size_t) n_slots), ctl(k::kKvCtlInts);
+
+    // Populate all 262,144 tokens (65,536 blocks) deterministically into both ref (VRAM) and host (pinned RAM).
+    uint32_t xs = 0x9E3779B9u;
+    auto next_f = [&]() -> float {
+        xs ^= xs << 13;
+        xs ^= xs >> 17;
+        xs ^= xs << 5;
+        return (float) ((int32_t) (xs & 0xFFFFu) - 32768) * (1.0f / 8192.0f);
+    };
+    for (size_t i = 0; i < hkc.size(); ++i) {
+        hkc[i] = next_f();
+        hvc[i] = next_f();
+    }
+    {
+        const int cur_stride = (int) (H * D);
+        for (int64_t p = 0; p < N; p += CHUNK) {
+            // Perturb first 64 floats per block slightly by chunk index so every block has unique K/V bytes.
+            const float salt = 0.015625f * (float) ((p / CHUNK) + 1);
+            for (int t = 0; t < CHUNK; ++t) {
+                const int64_t pos = p + t;
+                hkc[(size_t) t * H * D + (size_t) (t & 63)] += salt;
+                hvc[(size_t) t * H * D + (size_t) (t & 63)] -= salt;
+                happ[(size_t) t * 4 + 0] = (int32_t) pos;
+                happ[(size_t) t * 4 + 1] = (int32_t) (pos + 1);
+                happ[(size_t) t * 4 + 2] = (int32_t) ((pos + 1) / 4);
+                happ[(size_t) t * 4 + 3] = 0;
+            }
+            ck(cudaMemcpyAsync(d_kc, hkc.data(), hkc.size() * 4, cudaMemcpyHostToDevice, cs), "sr k");
+            ck(cudaMemcpyAsync(d_vc, hvc.data(), hvc.size() * 4, cudaMemcpyHostToDevice, cs), "sr v");
+            ck(cudaMemcpyAsync(d_app_steps, happ.data(), happ.size() * 4, cudaMemcpyHostToDevice, cs), "sr st");
+            k::kv_append_q8_steps(ref.p.k_q, ref.p.v_q, ref.p.k_scale, ref.p.v_scale, ident,
+                                  d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, CHUNK, s, cs, nullptr);
+            k::kv_append_q8_steps(slots.p.k_q, slots.p.v_q, slots.p.k_scale, slots.p.v_scale, all_neg1,
+                                  d_app_steps, k::kStepCount, d_kc, d_vc, cur_stride, CHUNK, s, cs, &host_p);
+        }
+        ck(cudaStreamSynchronize(cs), "sr populate sync");
+    }
+
+    int bad = 0;
+    auto range_blocks = [](int32_t b0, int32_t cnt) {
+        std::vector<int32_t> v((size_t) cnt);
+        for (int32_t i = 0; i < cnt; ++i) v[(size_t) i] = b0 + i;
+        return v;
+    };
+
+    auto run_batch = [&](const std::vector<std::vector<int32_t>>& block_lists, bool check_attn, const char* tag) {
+        const int n_q = (int) block_lists.size();
+        std::vector<int32_t> hids((size_t) n_q * cap, 0), hst((size_t) n_q * 4, 0);
+        for (int t = 0; t < n_q; ++t) {
+            const auto& blks = block_lists[(size_t) t];
+            int64_t w = 0;
+            for (int32_t bk : blks) {
+                for (int i = 0; i < 4 && w < cap; ++i) hids[(size_t) t * cap + (size_t) (w++)] = bk * 4 + i;
+            }
+            hst[(size_t) t * 4 + 0] = (int32_t) (N - 1);
+            hst[(size_t) t * 4 + 1] = (int32_t) N;
+            hst[(size_t) t * 4 + 2] = (int32_t) (N / 4);
+            hst[(size_t) t * 4 + 3] = (int32_t) w;
+        }
+        ck(cudaMemcpyAsync(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice, cs), "sr ids");
+        ck(cudaMemcpyAsync(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice, cs), "sr steps");
+        if (check_attn) {
+            for (int64_t i = 0; i < (int64_t) n_q * NH * D; ++i) hq[(size_t) i] = next_f();
+            ck(cudaMemcpyAsync(q, hq.data(), (size_t) n_q * NH * D * 4, cudaMemcpyHostToDevice, cs), "sr q");
+            k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, cs);
+        }
+        k::kv_stream_resolve(m, slots.attn(m.page_table), host_p, k::kKvInt8, ids, steps, n_q, cap, s, cs);
+        if (check_attn) {
+            k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, cs);
+        }
+        ck(cudaStreamSynchronize(cs), "sr batch sync");
+        if (check_attn) {
+            ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "sr a");
+            ck(cudaMemcpy(b2.data(), out_str, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "sr b");
+            if (std::memcmp(a.data(), b2.data(), (size_t) n_q * NH * D * 4) != 0) {
+                if (bad++ < 10) std::fprintf(stderr, "  sink_recency %s: bitwise attention mismatch\n", tag);
+            }
+        }
+    };
+
+    auto verify_map = [&](int active, const char* tag) {
+        ck(cudaMemcpy(pt.data(), m.page_table, (size_t) n_blocks * 4, cudaMemcpyDeviceToHost), "sr pt");
+        ck(cudaMemcpy(sb.data(), m.slot_block, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "sr sb");
+        ck(cudaMemcpy(ctl.data(), m.ctl, (size_t) k::kKvCtlInts * 4, cudaMemcpyDeviceToHost), "sr ctl");
+        if (ctl[3] != 0) {
+            if (bad++ < 10) std::fprintf(stderr, "  sink_recency %s: overflow=%d\n", tag, ctl[3]);
+        }
+        for (int64_t bk = 0; bk < n_blocks; ++bk) {
+            const int32_t sl = pt[(size_t) bk];
+            if (sl < -1 || sl >= active || (sl >= 0 && sb[(size_t) sl] != bk)) {
+                if (bad++ < 10) std::fprintf(stderr, "  sink_recency %s: pt[%lld]=%d invalid (active=%d)\n",
+                                             tag, (long long) bk, sl, active);
+                break;
+            }
+        }
+        for (int64_t sl = 0; sl < active; ++sl) {
+            const int32_t bk = sb[(size_t) sl];
+            if (bk < -1 || bk >= n_blocks || (bk >= 0 && pt[(size_t) bk] != sl)) {
+                if (bad++ < 10) std::fprintf(stderr, "  sink_recency %s: sb[%lld]=%d mismatch\n", tag, (long long) sl, bk);
+                break;
+            }
+        }
+    };
+
+    auto run_256k_storm = [&](int sink_b, int rec_b, int64_t& sink_kept_out, int64_t& rec_kept_out, bool check_parity) {
+        k::kv_stream_set_protect(sink_b, rec_b);
+        k::kv_stream_set_active_slots(m, (int) n_slots, cs);
+        k::kv_stream_reset(m, cs);
+        ck(cudaStreamSynchronize(cs), "sr reset sync");
+
+        // Warm sink [0, 1024) and recency [63487, 65536).
+        run_batch({range_blocks(0, 512), range_blocks(512, 512)}, false, "warm_sink");
+        run_batch({range_blocks(63487, 512), range_blocks(63999, 512),
+                   range_blocks(64511, 512), range_blocks(65023, 512)}, false, "warm_rec1");
+        run_batch({range_blocks(65535, 1)}, false, "warm_rec2");
+
+        // Stream 51,200 distinct middle blocks [2048, 53248) (> 1.56x the 32,768-slot VRAM pool).
+        for (int32_t b0 = 2048; b0 < 53248; b0 += 2048) {
+            run_batch({range_blocks(b0, 512), range_blocks(b0 + 512, 512),
+                       range_blocks(b0 + 1024, 512), range_blocks(b0 + 1536, 512)}, false, "storm");
+        }
+        verify_map((int) n_slots, sink_b > 0 ? "storm_protected" : "storm_control");
+        sink_kept_out = 0;
+        for (int32_t b = 0; b < 1024; ++b) sink_kept_out += (pt[(size_t) b] >= 0);
+        rec_kept_out = 0;
+        for (int32_t b = 63487; b <= 65535; ++b) rec_kept_out += (pt[(size_t) b] >= 0);
+
+        if (check_parity) {
+            const uint64_t m0 = k::kv_stream_counters(m).misses;
+            run_batch({range_blocks(0, 512), range_blocks(512, 512),
+                       range_blocks(64512, 512), range_blocks(65024, 512)}, true, "post_storm_parity");
+            const uint64_t m1 = k::kv_stream_counters(m).misses;
+            if (m1 != m0) {
+                std::fprintf(stderr, "  sink_recency: protected blocks missed after storm (%llu -> %llu)\n",
+                             (unsigned long long) m0, (unsigned long long) m1);
+                ++bad;
+            }
+        }
+    };
+
+    // (a) 256K sweep: protected vs unprotected control.
+    int64_t prot_sink = 0, prot_rec = 0, ctrl_sink = 0, ctrl_rec = 0;
+    run_256k_storm(1024, 2048, prot_sink, prot_rec, true);
+    if (prot_sink != 1024 || prot_rec != 2049) {
+        std::fprintf(stderr, "  sink_recency: protected storm lost blocks (sink=%lld/1024, rec=%lld/2049)\n",
+                     (long long) prot_sink, (long long) prot_rec);
+        ++bad;
+    }
+    run_256k_storm(0, 0, ctrl_sink, ctrl_rec, false);
+    if (ctrl_sink >= 1024 || ctrl_rec >= 2049) {
+        std::fprintf(stderr, "  sink_recency: control storm did not evict (sink=%lld/1024, rec=%lld/2049)\n",
+                     (long long) ctrl_sink, (long long) ctrl_rec);
+        ++bad;
+    }
+
+    // (b) Adversarial Phase 2 fallback proof (power-of-2 active_slots = 8192):
+    //     1024 sink + 1025 recency = 2049 protected slots; 6143 middle slots are all pinned as `mine` in the same call
+    //     while requesting 1536 brand-new blocks (6143 + 1536 = 7679 <= 8192). Phase 1 finds 0 victims; Phase 2 MUST
+    //     drop protection and evict 1536 protected slots with 0 overflow and bitwise-exact attention parity.
+    {
+        constexpr int ACT = 8192;
+        k::kv_stream_set_protect(1024, 1024);
+        k::kv_stream_set_active_slots(m, ACT, cs);
+        k::kv_stream_reset(m, cs);
+        ck(cudaStreamSynchronize(cs), "sr adv8k reset");
+
+        // Fill all 8,192 slots: 1024 sink + 1025 recency + 6143 middle.
+        run_batch({range_blocks(0, 512), range_blocks(512, 512)}, false, "adv8k_sink");
+        run_batch({range_blocks(64511, 512), range_blocks(65023, 512), range_blocks(65535, 1)}, false, "adv8k_rec");
+        for (int32_t off = 0; off < 6143; off += 512) {
+            const int32_t cnt = std::min<int32_t>(512, 6143 - off);
+            run_batch({range_blocks(2048 + off, cnt)}, false, "adv8k_mid");
+        }
+
+        // Single adversarial resolve: 12 queries hit all 6143 middle blocks + 3 queries demand 1536 brand-new blocks.
+        std::vector<std::vector<int32_t>> adv;
+        adv.reserve(15);
+        for (int32_t off = 0; off < 6143; off += 512) {
+            const int32_t cnt = std::min<int32_t>(512, 6143 - off);
+            adv.push_back(range_blocks(2048 + off, cnt));
+        }
+        adv.push_back(range_blocks(10000, 512));
+        adv.push_back(range_blocks(10512, 512));
+        adv.push_back(range_blocks(11024, 512));
+        run_batch(adv, true, "adv8k_phase2");
+        verify_map(ACT, "adv8k_phase2");
+        for (int32_t b = 10000; b < 11536; ++b) {
+            if (pt[(size_t) b] < 0) {
+                if (bad++ < 10) std::fprintf(stderr, "  sink_recency adv8k: block %d not placed\n", b);
+                break;
+            }
+        }
+    }
+
+    // (c) Adversarial Phase 2 fallback on non-multiple-of-1024 active_slots = 5000 (tests proportional n/4 clamping
+    //     1024/2048 -> 416/834 AND Phase 2 wrap-around termination when n % RT != 0).
+    {
+        constexpr int ACT = 5000;
+        k::kv_stream_set_protect(1024, 2048);
+        k::kv_stream_set_active_slots(m, ACT, cs);
+        k::kv_stream_reset(m, cs);
+        ck(cudaStreamSynchronize(cs), "sr adv5k reset");
+
+        // Clamped windows: sink [0, 416) (416 blocks), recency [64701, 65535] (835 blocks) => 1251 protected slots;
+        // remaining 3749 slots hold middle [2048, 5797).
+        run_batch({range_blocks(0, 416), range_blocks(64701, 512), range_blocks(65213, 323)}, false, "adv5k_prot");
+        for (int32_t off = 0; off < 3749; off += 512) {
+            const int32_t cnt = std::min<int32_t>(512, 3749 - off);
+            run_batch({range_blocks(2048 + off, cnt)}, false, "adv5k_mid");
+        }
+
+        // Single adversarial resolve: 8 queries hit all 3749 middle blocks + 2 queries demand 1024 brand-new blocks
+        // (3749 + 1024 = 4773 <= 5000), forcing Phase 2 eviction of 1024 protected slots.
+        std::vector<std::vector<int32_t>> adv;
+        adv.reserve(10);
+        for (int32_t off = 0; off < 3749; off += 512) {
+            const int32_t cnt = std::min<int32_t>(512, 3749 - off);
+            adv.push_back(range_blocks(2048 + off, cnt));
+        }
+        adv.push_back(range_blocks(12000, 512));
+        adv.push_back(range_blocks(12512, 512));
+        run_batch(adv, true, "adv5k_phase2");
+        verify_map(ACT, "adv5k_phase2");
+        for (int32_t b = 12000; b < 13024; ++b) {
+            if (pt[(size_t) b] < 0) {
+                if (bad++ < 10) std::fprintf(stderr, "  sink_recency adv5k: block %d not placed\n", b);
+                break;
+            }
+        }
+    }
+
+    std::printf("  sink+recency 256K (32K slots / 64K blocks): protected kept %lld/1024 sink & %lld/2049 rec "
+                "(control %lld/%lld), phase-2 adversarial 8192 & 5000: %d failures\n",
+                (long long) prot_sink, (long long) prot_rec, (long long) ctrl_sink, (long long) ctrl_rec, bad);
+
+    ck(cudaStreamDestroy(cs), "sr destroy stream");
+    auto dfree = [](void* p) { if (p) cudaFree(p); };
+    dfree(ref.p.k_q); dfree(ref.p.v_q); dfree(ref.p.k_scale); dfree(ref.p.v_scale);
+    dfree(slots.p.k_q); dfree(slots.p.v_q); dfree(slots.p.k_scale); dfree(slots.p.v_scale);
+    for (void* h : host_allocs) cudaFreeHost(h);
+    dfree(ident); dfree(all_neg1);
+    dfree(m.page_table); dfree(m.slot_block); dfree(m.slot_stamp); dfree(m.slot_ref);
+    dfree(m.miss_block); dfree(m.miss_slot); dfree(m.ctl);
+    dfree(d_kc); dfree(d_vc); dfree(d_app_steps); dfree(ids); dfree(steps); dfree(q);
+    dfree(scratch); dfree(out_ref); dfree(out_str);
+    return bad == 0;
+}
 }  // namespace
 
 int main() {
@@ -695,6 +1386,8 @@ int main() {
     if (!run(k::kKvInt8, true)) ++g_fail;
 #endif
     if (!run_elastic_ladder()) ++g_fail;
+    if (!run_invalidate_from_test()) ++g_fail;
+    if (!run_sink_recency_test()) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

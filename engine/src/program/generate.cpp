@@ -12713,6 +12713,7 @@ int main(int argc, char** argv) {
         strata::core::HybridKvPolicy policy{};
         std::vector<strata::core::VmmChunk> spare;   // out of the cache / shrunk pools, ready for zero-churn reuse
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
+        int short_streak = 0;                        // consecutive down-tier short requests while a >=32K session is parked
         ~KvGrow() {
             for (const strata::core::VmmChunk h : spare) strata::core::vmm_chunk_free(h);
             spare.clear();
@@ -13085,6 +13086,11 @@ int main(int argc, char** argv) {
             const int64_t nq = ss.qsa_alloc;
             if (qstates == nullptr || nq <= 0) return true;
             const strata::core::HybridKvAction act = kvg.policy.plan_ensure(kvg.cells, kvg.active_slots, raw_cells, mtp_max_pos);
+            if (act.grow_meta || act.grow_vram || act.shrink_vram ||
+                kvg.policy.target_for(kvg.policy.required_with_headroom(raw_cells, mtp_max_pos)).tier >=
+                    kvg.policy.tier_of_meta_cells(kvg.cells)) {
+                kvg.short_streak = 0;
+            }
             if (!act.grow_meta && !act.grow_vram && !act.shrink_vram) return true;
             quiesce();
             strata::core::conversation_park_join();
@@ -13190,10 +13196,29 @@ int main(int argc, char** argv) {
             auto* qstates = ss.qsa_alloc > 0 ? &ss.qsa_states[ss.qsa_ord0] : nullptr;
             const int64_t nq = ss.qsa_alloc;
             if (qstates == nullptr || nq <= 0) return true;
-            // In Hybrid Elastic mode, #1128 hold is lifted because v7 M2 parked sessions live in Host RAM/SSD
-            // and restore calls kvg_ensure; HybridKvPolicy hysteresis guards against single-turn jitter.
-            const strata::core::HybridKvAction act = kvg.policy.plan_trim(kvg.cells, kvg.active_slots, raw_cells, session_reset);
-            if (!act.shrink_meta && !act.shrink_vram && !act.grow_vram) return true;
+            // In Hybrid Elastic mode, parked sessions live in Host RAM/SSD and restore calls kvg_ensure;
+            // parked-aware trim debounce (STRATA_HYBRID_TRIM_DEBOUNCE, default 2, <=256K tiers only) prevents
+            // 128K->16K->128K ping-pong on single short side requests while 512K/1M ALWAYS trim on Turn 1.
+            static const bool debounce_env_set = std::getenv("STRATA_HYBRID_TRIM_DEBOUNCE") != nullptr;
+            static const int debounce_env_val = strata::core::hybrid_parse_trim_debounce(
+                std::getenv("STRATA_HYBRID_TRIM_DEBOUNCE"), kvg.policy.config().trim_debounce_turns);
+            if (debounce_env_set) kvg.policy.set_trim_debounce_turns(debounce_env_val);
+            const strata::core::HybridKvAction act = kvg.policy.plan_trim_debounced(
+                kvg.cells, kvg.active_slots, raw_cells, hold, kvg.short_streak, session_reset);
+            if (!act.shrink_meta && !act.shrink_vram && !act.grow_vram) {
+                if (kvg.short_streak > 0) {
+                    const strata::core::HybridKvAction raw_act =
+                        kvg.policy.plan_trim(kvg.cells, kvg.active_slots, raw_cells, session_reset);
+                    if (raw_act.shrink_meta || raw_act.shrink_vram) {
+                        std::fprintf(stderr, "strata hybrid-kv: trim-hold req=%lld parked=%lld streak=%d/%d "
+                                             "meta_cells=%lld active_slots=%lld\n",
+                                     (long long) raw_cells, (long long) hold, kvg.short_streak,
+                                     kvg.policy.config().trim_debounce_turns, (long long) kvg.cells,
+                                     (long long) kvg.active_slots);
+                    }
+                }
+                return true;
+            }
             strata::core::conversation_park_join();
             if (cudaDeviceSynchronize() != cudaSuccess) return false;
             auto give_spare = [&](strata::core::VmmChunk h) { if (h) kvg.spare.push_back(h); };
@@ -15277,6 +15302,10 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (!multi_gpu && !o.prefill_head_alias && o.batch == 0 && o.pipeline_windows == 0 &&
+            (!use_mtp || strata::core::NativeHead::mtp_has_draft_vocab(o.mtp, o.mtp_draft_vocab)) &&
+            !(use_df2 && strata::core::Dflash2Drafter::head_native()))
+            native_head.enable_bitplane_inplace();
         // each stage's verifier gets its stage's slot sessions
         if (o.batch > 0) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -15498,6 +15527,18 @@ int main(int argc, char** argv) {
                                          "(--conversation-cache-mib N asks for one anyway)\n");
             } else {
                 o.conversation_cache_mib = 0;
+            }
+        }
+        if (o.serve) {
+            constexpr uint64_t kRamWarnMargin = 1536ULL << 20;
+            const uint64_t ram_floor = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
+            if (const auto mem = strata::core::sample_host_memory();
+                mem && ram_floor <= UINT64_MAX - kRamWarnMargin && mem->available < ram_floor + kRamWarnMargin) {
+                std::fprintf(stderr, "strata ram-headroom: warning phase=init avail_mib=%llu floor_mib=%lld "
+                                     "cache_bytes_mib=%lld spill_entries=0\n",
+                             (unsigned long long) (mem->available >> 20),
+                             (long long) o.conversation_cache_min_free_mib,
+                             (long long) std::max<int64_t>(0, o.conversation_cache_mib));
             }
         }
         strata::core::ConversationCache conversations(
@@ -21976,23 +22017,76 @@ int main(int argc, char** argv) {
                     const auto t0 = Clock::now();
                     const size_t sp_tokens = sp_entry->tokens;
                     const uint64_t sp_bytes = sp_entry->bytes;
+                    const auto delta_meta = spill.delta_info(sp.serial);
+                    uint64_t donor_serial = 0;
+                    strata::core::SavedConversation donor_view;
+                    if (delta_meta && delta_meta->is_delta)
+                        donor_serial = strata::core::spill_find_ram_cow_donor(conversations, *delta_meta, donor_view);
+                    struct DonorGuard {
+                        strata::core::ConversationCache& cache;
+                        bool active = false;
+                        ~DonorGuard() { if (active) cache.unguard(); }
+                    } donor_guard{conversations, false};
+                    if (donor_serial != 0) {
+                        conversations.guard(donor_serial);
+                        donor_guard.active = true;
+                    }
                     strata::core::SavedConversation image;
+                    strata::core::SessionStatus sp_st;
+                    bool used_cow_donor = false;
                     std::string why;
                     try {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                        limits.admit = [floor, &o, &spill_writer, &spill_reclaim, &pools_budget, &conversations](uint64_t need, std::string& w) {
+                            std::optional<strata::core::HostMemoryReading> mem;
+                            auto check_admit = [&] {
+                                mem = strata::core::sample_host_memory();
+                                return strata::core::conversation_memory_admit(
+                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
+                            };
+                            if (check_admit()) return true;
+                            // Bug 2 fix: drain async spill writer, shrink idle pools, release heap, re-sample.
+                            if (spill_writer) {
+                                spill_writer->wait_idle();
+                                spill_reclaim();
+                            }
+                            pools_budget.shrink((size_t) -1);
+                            strata::core::release_free_heap();
+                            if (check_admit()) return true;
+                            // Still short: evict non-guarded RAM entries (short <8192 first, then oldest with private_bytes > 0;
+                            // guarded CoW donor is never evicted!).
+                            const uint64_t required = need > UINT64_MAX - floor ? UINT64_MAX : need + floor;
+                            const uint64_t evictable = (uint64_t) conversations.evictable_bytes(false);
+                            if (evictable > 0 && conversations.size() > 0) {
+                                const strata::core::EvictForRam r = strata::core::evict_for_ram(
+                                    check_admit,
+                                    [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                                    [&]() -> size_t {
+                                        const size_t b = conversations.oldest_evictable_bytes(false, true);
+                                        if (b == 0 || !conversations.evict_oldest(false, true)) return 0;
+                                        if (spill_writer) {
+                                            spill_writer->wait_idle();
+                                            spill_reclaim();
+                                        }
+                                        if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                                        strata::core::release_free_heap();
+                                        return b;
+                                    },
+                                    conversations.slots(),
+                                    required,
+                                    evictable);
+                                if (r.fits) return true;
+                            }
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                 std::min<uint64_t>(o.max_context, sp_tokens), (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, std::move(limits), image, why)) {
+                            spill.take_serial(sp.serial, *spill_id, std::move(limits), image, why, &sp_st,
+                                              donor_serial != 0 ? &donor_view : nullptr, &used_cow_donor)) {
 #ifdef STRATA_WITH_LOOP
                             const auto actual = strata::core::conversation_image_prefix(image, ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -22003,20 +22097,27 @@ int main(int argc, char** argv) {
                             else
                                 from_ssd = true;
                         }
-                        if (!from_ssd) spill.drop_serial(sp.serial);
+                        // Bug 3 fix: never destroy a valid SSD entry on transient SessionError::memory.
+                        if (!from_ssd && sp_st.error != strata::core::SessionError::memory) spill.drop_serial(sp.serial);
                     } catch (const std::bad_alloc&) {
+                        sp_st.error = strata::core::SessionError::memory;
                         why = "not enough RAM to read it";
-                        spill.drop_serial(sp.serial);
                     }
                     if (from_ssd) {
+                        const uint64_t read_bytes = (delta_meta && delta_meta->is_delta && !used_cow_donor)
+                            ? (delta_meta->base_bytes + delta_meta->delta_bytes) : sp_bytes;
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-                        std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
+                        spill_cost.saw_read(read_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                        std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier%s in %.1f ms "
                                              "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
+                                     used_cow_donor ? " (CoW delta fast path)" : (delta_meta && delta_meta->is_delta ? " (delta+base)" : ""),
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         incoming.emplace(std::move(image));
                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
+                    } else if (sp_st.error == strata::core::SessionError::memory) {
+                        std::fprintf(stderr, "strata serve: conversation cache: deferring SSD snapshot (%zu tokens, %s; kept on SSD); "
+                                             "falling back to prefill\n", sp_tokens, why.c_str());
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: discarding SSD snapshot (%zu tokens, %s); "
                                              "falling back to prefill\n", sp_tokens, why.c_str());
@@ -22312,7 +22413,15 @@ int main(int argc, char** argv) {
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
                        !swapped_parked) {
-                if (!park_current(incoming ? incoming->bytes() : 0)) {
+                if (spill.enabled() && spill.cow_delta_enabled() && stages.empty()) {
+                    spill.update_prefix_hints(strata::core::spill_collect_prefix_hints(
+                        conversations, live, live_imgs, cvec_cached
+#ifdef STRATA_WITH_LOOP
+                        , loop_key_cached
+#endif
+                        , incoming ? &*incoming : nullptr));
+                }
+                if (!park_current(incoming ? conversations.additional_physical_bytes(*incoming) : 0)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
@@ -22579,13 +22688,31 @@ int main(int argc, char** argv) {
             if (kvg.on) {
                 kv_quiesce();
                 // STRATA_KV_GROW_HOLD=1 (legacy mode-0 opt-in): keep the K/V as long as the longest parked conversation.
-                // Under Hybrid Elastic, #1128 hold is lifted (parked sessions live in Host RAM/SSD and restore calls kvg_ensure).
+                // Under Hybrid Elastic, pass the longest parked session to plan_trim_debounced (debounces <=256K tiers;
+                // 512K/1M always bypass debounce on Turn 1).
                 static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
-                const int64_t trim_hold = (!kvg.hybrid && hold_on) ? conversations.longest_tokens() + 256 : 0;
+                const int64_t parked_max = std::max<int64_t>(
+                    (int64_t) conversations.longest_tokens(),
+                    spill.enabled() ? spill.longest_tokens() : 0);
+                const int64_t trim_hold = kvg.hybrid ? parked_max
+                                                     : (hold_on ? (int64_t) conversations.longest_tokens() + 256 : 0);
                 if (!kvg_trim(n, trim_hold, resume == 0)) {
                     std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
                     std::fflush(stdout);
                     return 1;
+                }
+            }
+            {
+                constexpr uint64_t kRamWarnMargin = 1536ULL << 20;
+                const uint64_t ram_floor = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
+                if (const auto mem = strata::core::sample_host_memory();
+                    mem && ram_floor <= UINT64_MAX - kRamWarnMargin && mem->available < ram_floor + kRamWarnMargin) {
+                    std::fprintf(stderr, "strata ram-headroom: warning avail_mib=%llu floor_mib=%lld "
+                                         "cache_bytes_mib=%llu spill_entries=%zu\n",
+                                 (unsigned long long) (mem->available >> 20),
+                                 (long long) o.conversation_cache_min_free_mib,
+                                 (unsigned long long) (conversations.bytes() >> 20),
+                                 spill.enabled() ? spill.size() : (size_t) 0);
                 }
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
@@ -23118,11 +23245,26 @@ int main(int argc, char** argv) {
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
+                // STRATA_LOAN_CHUNK_MIN (default 128; 0 or >=256 = legacy 256): allow a 128-token loan for T <= 128
+                // (safe for all QSA/GDN/HC/MoE prefill kernels, avoids rounding <=128-token incremental turns up to 256).
+                static const int64_t loan_chunk_min = [] {
+                    const char* v = std::getenv("STRATA_LOAN_CHUNK_MIN");
+                    if (v == nullptr || v[0] == '\0') return (int64_t) 128;
+                    char* end = nullptr;
+                    const long long raw = std::strtoll(v, &end, 10);
+                    if (end == v || *end != '\0' || raw <= 0) return (int64_t) 256;
+                    return std::clamp<int64_t>((int64_t) raw, 64, 256);
+                }();
+                auto clamp_small_loan = [&](int64_t w) -> int64_t {
+                    if (loan_chunk_min < 256 && tokens > 0 && tokens <= loan_chunk_min && w == 256)
+                        return std::min<int64_t>(o.prefill_chunk, loan_chunk_min);
+                    return w;
+                };
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                 // one GPU: equal chunks (equal_cut_rule.hpp), unless their loan would take more slots than today's cut
                 const bool eq_one_gpu = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                         !o.prefill_head_alias && o.batch <= 1;
-                int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, eq_one_gpu));
+                int64_t want_full = clamp_small_loan(loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, eq_one_gpu)));
                 // the equal chunk that kEqualMinChunk turned down (equal_cut_rule.hpp declined_equal; 0: none): kept below
                 // when today's cut, handed back for it, cannot be lent but the equal cut can (keep_equal)
                 int64_t pf_declined_eq = 0;
@@ -23131,7 +23273,7 @@ int main(int argc, char** argv) {
                     pf_declined_eq = strata::prefill::equal_cut::declined_equal(tokens, o.prefill_chunk,
                                                                                 strata::prefill::Prefill::stream_all_min_tokens());
                 if (eq_one_gpu) {
-                    const int64_t want_today = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, false));
+                    const int64_t want_today = clamp_small_loan(loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, false)));
                     if (want_full != want_today && pf_parts[0].first >= 0) {
                         const int64_t floor_eq = strata::prefill::Prefill::stream_all_min_tokens();
                         auto tail_eq = [&](int64_t w) -> int64_t {
@@ -23147,7 +23289,7 @@ int main(int argc, char** argv) {
                     }
                 }
 #else
-                const int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk));
+                const int64_t want_full = clamp_small_loan(loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk)));
 #endif
                 // #340: a short enough request reads in the stages' own S-token chunks (nothing lent)
                 const int64_t want_seg = o.prefill_head_alias ? o.prefill_chunk
@@ -27441,6 +27583,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
+        if (!multi_gpu && !o.prefill_head_alias && o.batch == 0 && o.pipeline_windows == 0 &&
+            (!use_mtp || strata::core::NativeHead::mtp_has_draft_vocab(o.mtp, o.mtp_draft_vocab)) &&
+            !(use_df2 && strata::core::Dflash2Drafter::head_native()))
+            native_head.enable_bitplane_inplace();
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)

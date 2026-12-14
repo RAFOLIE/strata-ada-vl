@@ -150,6 +150,18 @@ inline int64_t hybrid_parse_max_vram_cells(const char* env_val, int64_t max_cont
     return std::max<int64_t>(std::min<int64_t>(cap, kHybridMilestoneAVramCells), aligned);
 }
 
+/// Parses `STRATA_HYBRID_TRIM_DEBOUNCE` (nullable env string):
+/// - null/empty/invalid/negative => `default_turns` (default 2)
+/// - `0` => exact legacy v8 immediate trim (debounce disabled)
+/// - `>= 1` => consecutive down-tier short turns required before trimming while a >=32K session is parked (clamped <=1000).
+inline int hybrid_parse_trim_debounce(const char* env_val, int default_turns = 2) {
+    if (env_val == nullptr || env_val[0] == '\0') return default_turns;
+    char* end = nullptr;
+    const long long raw = std::strtoll(env_val, &end, 10);
+    if (end == env_val || *end != '\0' || raw < 0) return default_turns;
+    return (int) std::min<long long>(raw, 1000);
+}
+
 struct HybridKvConfig {
     int64_t max_context = 1048576;
     int64_t max_vram_cells = kHybridDefaultMaxVramCells;   ///< 32768 (Milestone A), 131072 (default), 262144 (A/B)
@@ -165,6 +177,9 @@ struct HybridKvConfig {
     uint64_t vmm_gran = kVmmGranularityDefault;
     int64_t trim_min_reclaim_mib = 256;
     int trim_min_tier_drop = 2;
+    int trim_debounce_turns = 2;           ///< env STRATA_HYBRID_TRIM_DEBOUNCE (default 2; 0 = legacy immediate v8 trim)
+    int64_t trim_hold_min_tokens = 32768;  ///< only debounce when a parked conversation >= 32K exists
+    int trim_debounce_max_tier = 4;        ///< tiers 0..4 (<=256K) eligible; 512K/1M (tiers 5..6) NEVER debounced
 
     /// True in Milestone A smoke mode (`STRATA_HYBRID_MAX_VRAM_CELLS=32768`): fixed 32K VRAM KV, elastic metadata VMM.
     bool fixed_vram_window() const { return max_vram_cells <= kHybridMilestoneAVramCells; }
@@ -208,6 +223,7 @@ public:
 
     explicit HybridKvPolicy(const HybridKvConfig& cfg = {}) : cfg_(cfg) {}
     const HybridKvConfig& config() const { return cfg_; }
+    void set_trim_debounce_turns(int turns) { cfg_.trim_debounce_turns = turns < 0 ? 0 : turns; }
 
     /// Computes `min(max_context, max(req_cells + meta_headroom, mtp_max_pos + mtp_headroom))`.
     int64_t required_with_headroom(int64_t req_cells, int64_t mtp_max_pos = 0) const {
@@ -345,6 +361,48 @@ public:
         act.preserve_resident_on_vram_shrink = !session_reset;
         act.net_reclaim_bytes = reclaim;
         return act;
+    }
+
+    /// Parked-aware debounced trim (`STAGE0_CODE_AUDIT.md §1.2`):
+    /// - If `raw_tier >= cur_tier`: resets `short_streak = 0` and returns a no-op action.
+    /// - Immediate bypass (no debounce) whenever `trim_debounce_turns <= 0`, OR
+    ///   `parked_hold_tokens < trim_hold_min_tokens`, OR `cur_tier > trim_debounce_max_tier`
+    ///   (`512K`/`1M` tiers 5..6 ALWAYS trim immediately on Turn 1 so single-user `1M -> <15K` `<100 ms` refill holds).
+    /// - Otherwise (`cur_tier <= 4` and a `>=32K` conversation is parked):
+    ///   - Increments `short_streak`.
+    ///   - While `short_streak < trim_debounce_turns`, evaluates `plan_trim` against `max(raw_cells, parked_hold_tokens)`
+    ///     (holding Tier 3 for a 70K parked session, or trimming Tier 4 256K down to Tier 3 128K).
+    ///   - Once `short_streak >= trim_debounce_turns`, resets `short_streak = 0` and trims to `raw_cells`.
+    HybridKvAction plan_trim_debounced(int64_t cur_meta_cells, int64_t cur_vram_slots,
+                                       int64_t raw_cells, int64_t parked_hold_tokens,
+                                       int& short_streak, bool session_reset = true) const {
+        const int cur_tier = tier_of_meta_cells(cur_meta_cells);
+        const int raw_tier = target_for(required_with_headroom(raw_cells, 0)).tier;
+        if (raw_tier >= cur_tier) {
+            short_streak = 0;
+            HybridKvAction act{};
+            act.target.tier = cur_tier;
+            act.target.meta_tier_cells = std::min<int64_t>(cfg_.max_context, kTierCells[cur_tier]);
+            act.target.meta_cells = cur_meta_cells;
+            act.target.vram_slots = cur_vram_slots;
+            act.target.vram_cells = cur_vram_slots * cfg_.page_size;
+            act.net_reclaim_bytes = 0;
+            return act;
+        }
+        if (cfg_.trim_debounce_turns <= 0 ||
+            parked_hold_tokens < cfg_.trim_hold_min_tokens ||
+            cur_tier > cfg_.trim_debounce_max_tier) {
+            short_streak = 0;
+            return plan_trim(cur_meta_cells, cur_vram_slots, raw_cells, session_reset);
+        }
+        if (short_streak < 0) short_streak = 0;
+        ++short_streak;
+        if (short_streak < cfg_.trim_debounce_turns) {
+            const int64_t eff_cells = std::max<int64_t>(raw_cells, parked_hold_tokens);
+            return plan_trim(cur_meta_cells, cur_vram_slots, eff_cells, session_reset);
+        }
+        short_streak = 0;
+        return plan_trim(cur_meta_cells, cur_vram_slots, raw_cells, session_reset);
     }
 
 private:

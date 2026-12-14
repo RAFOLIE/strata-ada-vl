@@ -115,6 +115,14 @@ void kv_stream_grow_slots(const KvStreamMap& m, int old_slots, int new_slots, vo
 /// synchronize `stream` before VMM-unmapping `[new_slots, old_slots)`.
 void kv_stream_shrink_slots(const KvStreamMap& m, int old_slots, int new_slots, void* stream);
 
+/// Selective prefix-preserving invalidation: evicts ONLY resident VRAM slots holding logical blocks
+/// `slot_block[sl] >= from_block` (clearing `page_table[b] = -1`, `slot_block[sl] = -1`, `slot_stamp[sl] = -1`,
+/// `slot_ref[sl] = 0` for those slots ONLY), preserving all resident hot prefix pages `[0, from_block)` intact in
+/// VRAM along with `ctl[0]` (epoch), `ctl[1]` (hand), counters, and `ctl[kKvCtlActiveSlots]`.
+/// Caller must pass `from_block = P_common / page_size` (floor) so any partially modified boundary page is
+/// invalidated. Safe on elastic active_slots; no-op when `from_block >= m.n_blocks`.
+void kv_stream_invalidate_from(const KvStreamMap& m, int32_t from_block, void* stream);
+
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
@@ -138,6 +146,10 @@ struct KvResolveGroups {
 
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream);
+
+/// Override CLOCK Sink + Recency eviction protection windows in blocks (`< 0` restores env defaults
+/// `STRATA_KV_SINK_BLOCKS` = 0 and `STRATA_KV_RECENCY_BLOCKS` = 0; opt-in via env > 0).
+void kv_stream_set_protect(int sink_blocks, int recency_blocks);
 
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);

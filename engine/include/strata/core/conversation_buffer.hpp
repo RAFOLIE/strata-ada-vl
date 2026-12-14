@@ -90,6 +90,18 @@ public:
         for (const auto& segment : segments_) n += segment.capacity();
         return n;
     }
+    /// Vector directory overhead excluding segment backing storage.
+    size_t directory_bytes() const { return segments_.capacity() * sizeof(SegmentRef); }
+    /// Visit each backing segment's identity pointer, capacity, and shared flag (use_count > 1).
+    template<class Fn> void visit_segments(Fn&& fn) const {
+        for (const auto& segment : segments_)
+            fn(static_cast<const void*>(segment.buf.get()), segment.capacity(), segment.shared());
+    }
+    /// Visit each segment's backing identity pointer and logical slice length in this buffer.
+    template<class Fn> void visit_segment_slices(Fn&& fn) const {
+        for (const auto& segment : segments_)
+            fn(static_cast<const void*>(segment.buf.get()), segment.size());
+    }
     /// Backing bytes uniquely owned by this buffer (excludes segments currently shared via CoW).
     size_t private_bytes() const {
         size_t n = 0;

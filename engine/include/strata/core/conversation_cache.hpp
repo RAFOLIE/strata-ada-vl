@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -24,6 +25,68 @@
 #endif
 
 namespace strata::core {
+
+/// Env kill-switch for v9 P0-2 (CoW deduplicated physical RAM accounting + SPDLT1 delta SSD spill/restore).
+/// Default: enabled (1); set STRATA_SPILL_COW_DELTA=0 for legacy v8 logical accounting & full STRSESS spill.
+inline bool spill_cow_delta_env_enabled() {
+    const char* v = std::getenv("STRATA_SPILL_COW_DELTA");
+    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+}
+
+namespace conversation_cache_detail {
+// Open-addressing set of unique non-null segment pointers. Uses stack storage for up to 3,072 distinct shared
+// segments (~48 GiB at 16 MiB/segment) with zero heap allocations, spilling to heap only beyond that.
+struct PtrDedupSet {
+    static constexpr size_t kInlineCap = 4096;
+    std::array<const void*, kInlineCap> inline_slots{};
+    std::vector<const void*> heap_slots;
+    size_t count = 0;
+
+    static size_t hash_ptr(const void* p) noexcept {
+        uint64_t x = reinterpret_cast<uintptr_t>(p);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ULL;
+        x ^= x >> 33;
+        return (size_t) x;
+    }
+    bool insert(const void* p) {
+        if (!p) return false;
+        if (heap_slots.empty()) {
+            if (count * 4 >= kInlineCap * 3) grow(kInlineCap * 2);
+            else return insert_into(inline_slots.data(), kInlineCap, p);
+        }
+        if (count * 4 >= heap_slots.size() * 3) grow(heap_slots.size() * 2);
+        return insert_into(heap_slots.data(), heap_slots.size(), p);
+    }
+private:
+    bool insert_into(const void** slots, size_t cap, const void* p) noexcept {
+        const size_t mask = cap - 1;
+        size_t idx = hash_ptr(p) & mask;
+        for (;;) {
+            const void* cur = slots[idx];
+            if (cur == p) return false;
+            if (cur == nullptr) { slots[idx] = p; ++count; return true; }
+            idx = (idx + 1) & mask;
+        }
+    }
+    void grow(size_t new_cap) {
+        std::vector<const void*> next(new_cap, nullptr);
+        const void* const* old_ptr = heap_slots.empty() ? inline_slots.data() : heap_slots.data();
+        const size_t old_cap = heap_slots.empty() ? kInlineCap : heap_slots.size();
+        const size_t mask = new_cap - 1;
+        for (size_t i = 0; i < old_cap; ++i) {
+            const void* cur = old_ptr[i];
+            if (!cur) continue;
+            size_t idx = hash_ptr(cur) & mask;
+            while (next[idx] != nullptr) idx = (idx + 1) & mask;
+            next[idx] = cur;
+        }
+        heap_slots = std::move(next);
+    }
+};
+} // namespace conversation_cache_detail
 
 /// #5697: hands the memory this process freed back to the system where the C library keeps it in its heap (glibc:
 /// malloc_trim, every arena; freed pages inside the heap are released, not only its top).  MemAvailable, which the
@@ -96,6 +159,15 @@ struct ConversationKv {
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
     }
+    size_t directory_bytes() const {
+        return k.directory_bytes() + v.directory_bytes() + k_scale.directory_bytes() +
+               v_scale.directory_bytes() + pooled.directory_bytes();
+    }
+    template<class Fn> void visit_segments(Fn&& fn) const {
+        k.visit_segments(fn); v.visit_segments(fn);
+        k_scale.visit_segments(fn); v_scale.visit_segments(fn);
+        pooled.visit_segments(fn);
+    }
     bool has_shared_segments() const {
         return k.has_shared_segments() || v.has_shared_segments() || k_scale.has_shared_segments() ||
                v_scale.has_shared_segments() || pooled.has_shared_segments();
@@ -152,6 +224,23 @@ struct ConversationKvReuse {
         for (const auto& layer : kv) n += layer.private_bytes();
         for (const auto& s : stages) n += s.unshared_bytes();
         return n;
+    }
+    bool has_shared_segments() const {
+        for (const auto& layer : kv) if (layer.has_shared_segments()) return true;
+        for (const auto& s : stages) if (s.has_shared_segments()) return true;
+        return false;
+    }
+    size_t overhead_bytes() const {
+        if (cow_shared) return 0;
+        size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
+                   ids.capacity() * sizeof(int32_t);
+        for (const auto& layer : kv) n += layer.directory_bytes();
+        for (const auto& s : stages) n += s.overhead_bytes();
+        return n;
+    }
+    template<class Fn> void visit_segments(Fn&& fn) const {
+        for (const auto& layer : kv) layer.visit_segments(fn);
+        for (const auto& s : stages) s.visit_segments(fn);
     }
 };
 
@@ -282,6 +371,30 @@ struct SavedConversation {
         for (const auto& k : kv) n += k.bytes();
         return n;
     }
+    bool has_shared_segments() const {
+        for (const auto& k : kv) if (k.has_shared_segments()) return true;
+        for (const auto& s : stage_images) if (s.has_shared_segments()) return true;
+        return false;
+    }
+    size_t overhead_bytes() const {
+        size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
+                   kv.capacity() * sizeof(ConversationKv);
+        for (const auto& s : stage_images) n += s.overhead_bytes();
+        for (const auto& c : checkpoints) n += c.bytes();
+        for (const auto& k : kv) n += k.directory_bytes();
+        return n;
+    }
+    size_t kv_private_bytes() const {
+        size_t n = 0;
+        for (const auto& k : kv) n += k.private_bytes();
+        for (const auto& s : stage_images) n += s.kv_private_bytes();
+        return n;
+    }
+    size_t private_bytes() const { return overhead_bytes() + kv_private_bytes(); }
+    template<class Fn> void visit_segments(Fn&& fn) const {
+        for (const auto& k : kv) k.visit_segments(fn);
+        for (const auto& s : stage_images) s.visit_segments(fn);
+    }
 };
 
 // Whole restores write every captured page, even when only a checkpoint matched.
@@ -369,14 +482,29 @@ public:
     };
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
-        : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}
+        : budget_(budget), slots_(slots), min_tokens_(min_tokens), cow_dedup_(spill_cow_delta_env_enabled()) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
+    bool cow_dedup_enabled() const { return cow_dedup_; }
+    void set_cow_dedup(bool on) { cow_dedup_ = on; }
     /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth one of `slots`.  Every
     /// parked conversation costs a whole slot whatever its length, so a client that interleaves short side requests
     /// with one long conversation spends the cache on the side requests and evicts the long one (oldest first) -
     /// exactly the reuse it wanted.  0 parks every conversation, whatever its size.
     bool wants(int64_t tokens) const { return min_tokens_ <= 0 || tokens >= min_tokens_; }
-    size_t bytes() const { return bytes_ + reuse_.unshared_bytes(); }
+    /// Logical RAM sum across parked entries plus unshared reuse (legacy v8 accounting).
+    size_t logical_bytes() const { return bytes_ + reuse_.unshared_bytes(); }
+    /// Deduplicated physical RAM across parked entries and retained reuse (counting each unique CoW segment once).
+    size_t physical_bytes() const {
+        if (!any_shared_all()) return bytes_ + reuse_.unshared_bytes();
+        return physical_bytes_dedup([](size_t) { return true; }, &reuse_, nullptr);
+    }
+    /// Net additional physical RAM bytes that `extra` (not currently in `entries_`) occupies beyond `entries_`.
+    /// When CoW deduplication is disabled or `extra` shares no segments, equals `extra.bytes()`.
+    size_t additional_physical_bytes(const SavedConversation& extra) const {
+        if (!cow_dedup_ || !extra.has_shared_segments() || entries_.empty()) return extra.bytes();
+        return additional_physical_bytes_dedup(extra);
+    }
+    size_t bytes() const { return cow_dedup_ ? physical_bytes() : logical_bytes(); }
     /// STRATA_PARK_SEGPOOL_MIB: the segment pool whose idle (resident, unused) bytes count against this cache's budget
     /// beside the images: make_room() gives them back BEFORE the budget could push an image out, so the pool never causes
     /// an eviction, a refused park or a failed RAM check that the cache would not have had without it.  Not owned; the
@@ -390,6 +518,8 @@ public:
     /// What the cache holds in RAM: its images, the retained K/V and the pool's idle bytes
     size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
     size_t size() const { return entries_.size(); }
+    const SavedConversation& entry_at(size_t i) const { return entries_.at(i); }
+    uint64_t serial_at(size_t i) const { return serials_.at(i); }
     size_t evictions() const { return evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
@@ -417,7 +547,7 @@ public:
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), false};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, false});
 #endif
-        if (enabled() && candidate.unshared_bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
+        if (enabled() && reuse_fits(candidate)) reuse_ = std::move(candidate);
     }
     /// Retain a zero-copy CoW view of `kv` (captured at `donor_tokens` and owned by a parked entry in `entries_`)
     /// with reusable prefix `prefix_tokens <= donor_tokens`. Buffers stay at `donor_tokens` extent so
@@ -441,7 +571,7 @@ public:
 #else
         ConversationKvReuse candidate{std::move(view), donor_tokens, unchanged, {}, std::move(ids), true};
 #endif
-        if (candidate.unshared_bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
+        if (reuse_fits(candidate)) reuse_ = std::move(candidate);
     }
     /// Retain a CoW prefix view from a specific parked entry `serial` (e.g. just parked from the live session
     /// before a checkpoint rewind). No-op if `serial` is gone or shorter than `prefix_tokens`.
@@ -614,15 +744,15 @@ public:
             // into take() of the >=16K donor.
             const bool donor_protected = protect_long && (int64_t) entries_[gi].live.ids.size() >= kLongProtectTokens;
             if (!donor_protected) {
-                size_t kept = 0, kept_bytes = 0;
+                size_t kept = 0;
                 bool long_protected = false;
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (stays(i)) {
                         ++kept;
-                        kept_bytes += entries_[i].bytes();
                         if (protect_long && (int64_t) entries_[i].live.ids.size() >= kLongProtectTokens)
                             long_protected = true;
                     }
+                const size_t kept_bytes = subset_budget_bytes(stays, nullptr);
                 if (!long_protected && (kept >= slots_ || kept_bytes > budget_ - held - incoming)) {
                     guard_blocked_ = true;
                     return false;
@@ -633,9 +763,10 @@ public:
             // #5697: decide before anything goes.  With every entry that may go gone, would the image fit beside the
             // ones that stay (a pinned shared prefix or protected long session)?  If not, the park is refused with the
             // cache as it was: before, the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
-            size_t kept = 0, kept_bytes = 0;
+            size_t kept = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
+                if (stays(i)) ++kept;
+            const size_t kept_bytes = subset_budget_bytes(stays, nullptr);
             if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
         }
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
@@ -653,25 +784,37 @@ public:
     // The parked conversation that has gone unused the longest (short < 8K entries before longer ones), for the
     // callers that free RAM one entry at a time and read MemAvailable after each (the physical-RAM admission gate
     // in generate.cpp, session_save_reclaim).
+    // When `prefer_private` is true (SSD restore RAM admission), prefers entries with private KV bytes (> 0)
+    // after short (< 8K) entries so pure shared-prefix base entries are not needlessly evicted.
     // False when none can go (empty, or only pinned/guarded/protected entries are left).
-    bool evict_oldest(bool protect_long = false) {
-        if (!drop_oldest(protect_long)) return false;
+    bool evict_oldest(bool protect_long = false, bool prefer_private = false) {
+        if (!drop_oldest(protect_long, prefer_private)) return false;
         release_free_heap();
         return true;
     }
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
-    size_t oldest_evictable_bytes(bool protect_long = false) const {
-        const size_t i = oldest_evictable_index(protect_long);
-        return i == SIZE_MAX ? 0 : entries_[i].bytes();
+    size_t oldest_evictable_bytes(bool protect_long = false, bool prefer_private = false) const {
+        const size_t i = oldest_evictable_index(protect_long, prefer_private);
+        if (i == SIZE_MAX) return 0;
+        if (!cow_dedup_ || !any_shared_all()) return entries_[i].bytes();
+        const size_t before = physical_bytes();
+        const size_t after = physical_bytes_dedup([i](size_t k) { return k != i; }, &reuse_, nullptr);
+        return before > after ? before - after : 0;
     }
     /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
     /// that may go (the same rule as oldest_evictable_bytes: no pinned shared prefix, not the guarded donor, not a protected
     /// long session when `protect_long` is set).  The RAM gate evicts nothing when even all of it would leave the park short.
     size_t evictable_bytes(bool protect_long = false) const {
-        size_t n = 0;
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (evictable_entry(i, protect_long)) n += entries_[i].bytes();
-        return n;
+        if (!cow_dedup_ || !any_shared_all()) {
+            size_t n = 0;
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (evictable_entry(i, protect_long)) n += entries_[i].bytes();
+            return n;
+        }
+        const size_t before = physical_bytes();
+        const size_t after = physical_bytes_dedup(
+            [&](size_t i) { return !evictable_entry(i, protect_long); }, &reuse_, nullptr);
+        return before > after ? before - after : 0;
     }
 
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
@@ -820,13 +963,20 @@ public:
     bool put(SavedConversation&& image, size_t held = 0, uint64_t* serial_out = nullptr) {
         const size_t n = image.bytes();
         const int64_t tokens = (int64_t) image.live.ids.size();
-        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        const size_t single_need = (cow_dedup_ && image.has_shared_segments())
+            ? physical_bytes_dedup([](size_t) { return false; }, nullptr, &image)
+            : n;
+        if (!enabled() || held > budget_ || single_need > budget_ - held) return false;   // make_room's refusal, first
 #ifdef STRATA_WITH_LOOP
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
 #else
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
-        if (!make_room(n, held, tokens)) return false;
+        if (cow_dedup_ && (image.has_shared_segments() || any_shared_all())) {
+            if (!make_room_for_image(image, held, tokens)) return false;
+        } else {
+            if (!make_room(n, held, tokens)) return false;
+        }
         const uint64_t serial = next_serial_++;
         entries_.push_back(std::move(image));
         serials_.push_back(serial);
@@ -866,6 +1016,116 @@ public:
     }
 
 private:
+    bool any_shared_entries() const {
+        for (const auto& e : entries_) if (e.has_shared_segments()) return true;
+        return false;
+    }
+    bool any_shared_all() const {
+        return reuse_.has_shared_segments() || any_shared_entries();
+    }
+    static void accumulate_saved(const SavedConversation& s, conversation_cache_detail::PtrDedupSet& seen, size_t& total) {
+        total += s.overhead_bytes();
+        s.visit_segments([&](const void* ptr, size_t cap, bool shared) {
+            if (!shared || seen.insert(ptr)) total += cap;
+        });
+    }
+    static void accumulate_reuse(const ConversationKvReuse& r, conversation_cache_detail::PtrDedupSet& seen, size_t& total) {
+        total += r.overhead_bytes();
+        r.visit_segments([&](const void* ptr, size_t cap, bool shared) {
+            if (!shared || seen.insert(ptr)) total += cap;
+        });
+    }
+    template<class Pred>
+    size_t physical_bytes_dedup(Pred include_entry, const ConversationKvReuse* r, const SavedConversation* extra) const {
+        conversation_cache_detail::PtrDedupSet seen;
+        size_t total = 0;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (include_entry(i)) accumulate_saved(entries_[i], seen, total);
+        if (r != nullptr) accumulate_reuse(*r, seen, total);
+        if (extra != nullptr) accumulate_saved(*extra, seen, total);
+        return total;
+    }
+    size_t additional_physical_bytes_dedup(const SavedConversation& extra) const {
+        conversation_cache_detail::PtrDedupSet seen;
+        for (const auto& e : entries_) {
+            if (!e.has_shared_segments()) continue;
+            e.visit_segments([&](const void* ptr, size_t, bool shared) {
+                if (shared) (void) seen.insert(ptr);
+            });
+        }
+        size_t total = extra.overhead_bytes();
+        extra.visit_segments([&](const void* ptr, size_t cap, bool shared) {
+            if (!shared || seen.insert(ptr)) total += cap;
+        });
+        return total;
+    }
+    template<class Pred>
+    size_t subset_budget_bytes(Pred include_entry, const SavedConversation* extra) const {
+        if (!cow_dedup_ || (!any_shared_entries() && !(extra && extra->has_shared_segments()))) {
+            size_t total = extra ? extra->bytes() : 0;
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (include_entry(i)) total += entries_[i].bytes();
+            return total;
+        }
+        return physical_bytes_dedup(include_entry, nullptr, extra);
+    }
+    bool reuse_fits(const ConversationKvReuse& candidate) const {
+        if (!cow_dedup_) return bytes_ <= budget_ && candidate.unshared_bytes() <= budget_ - bytes_;
+        if (!any_shared_entries() && !candidate.has_shared_segments())
+            return bytes_ <= budget_ && candidate.unshared_bytes() <= budget_ - bytes_;
+        return physical_bytes_dedup([](size_t) { return true; }, &candidate, nullptr) <= budget_;
+    }
+    bool make_room_for_image(const SavedConversation& image, size_t held, int64_t incoming_tokens) {
+        if (!enabled() || held > budget_) return false;
+        const bool protect_long = incoming_tokens >= 0 && incoming_tokens < kShortProtectTokens;
+        auto stays = [&](size_t i) {
+            return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_) ||
+                   (protect_long && (int64_t) entries_[i].live.ids.size() >= kLongProtectTokens);
+        };
+        if (const size_t gi = guarded_ != 0 ? index_of(guarded_) : SIZE_MAX; gi != SIZE_MAX) {
+            const bool donor_protected = protect_long && (int64_t) entries_[gi].live.ids.size() >= kLongProtectTokens;
+            if (!donor_protected) {
+                size_t kept = 0;
+                bool long_protected = false;
+                for (size_t i = 0; i < entries_.size(); ++i)
+                    if (stays(i)) {
+                        ++kept;
+                        if (protect_long && (int64_t) entries_[i].live.ids.size() >= kLongProtectTokens)
+                            long_protected = true;
+                    }
+                const size_t kept_with_img = subset_budget_bytes(stays, &image);
+                if (!long_protected && (kept >= slots_ || kept_with_img > budget_ - held)) {
+                    guard_blocked_ = true;
+                    return false;
+                }
+            }
+        }
+        {
+            size_t kept = 0;
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (stays(i)) ++kept;
+            const size_t kept_with_img = subset_budget_bytes(stays, &image);
+            if (kept >= slots_ || kept_with_img > budget_ - held) return false;
+        }
+        auto projected = [&] {
+            return physical_bytes_dedup([](size_t) { return true; }, &reuse_, &image);
+        };
+        auto trim_pool_projected = [&] {
+            if (pool_ == nullptr) return;
+            const size_t proj = projected();
+            const size_t idle = pool_->idle_bytes();
+            const size_t avail = budget_ > held ? budget_ - held : 0;
+            const size_t room = avail > proj ? avail - proj : 0;
+            if (idle > room) pool_->shrink(idle - room);
+        };
+        trim_pool_projected();
+        if (projected() > budget_ - held) reuse_ = {};
+        while (!entries_.empty() && (entries_.size() >= slots_ || projected() > budget_ - held)) {
+            if (!drop_oldest(protect_long)) return false;
+        }
+        trim_pool_projected();
+        return true;
+    }
     // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
     // need more than the loop in make_room leaves them)
     void trim_pool(size_t incoming_and_held) {
@@ -880,17 +1140,26 @@ private:
     }
     /// Value-aware victim choice: evict the oldest short (< kShortProtectTokens) entry before
     /// any longer conversation, preserving strict oldest-first order within each tier.
-    size_t oldest_evictable_index(bool protect_long) const {
+    /// When `prefer_private` is true, prefers entries with private KV bytes (> 0) before pure shared-prefix entries.
+    size_t oldest_evictable_index(bool protect_long, bool prefer_private = false) const {
         for (size_t i = 0; i < entries_.size(); ++i)
             if (evictable_entry(i, protect_long) && (int64_t) entries_[i].live.ids.size() < kShortProtectTokens)
                 return i;
+        if (prefer_private) {
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (evictable_entry(i, protect_long) && entries_[i].kv_private_bytes() > 0)
+                    return i;
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (evictable_entry(i, protect_long) && entries_[i].private_bytes() > 0)
+                    return i;
+        }
         for (size_t i = 0; i < entries_.size(); ++i)
             if (evictable_entry(i, protect_long)) return i;
         return SIZE_MAX;
     }
     // evict_oldest() without handing the memory back (make_room's loop)
-    bool drop_oldest(bool protect_long = false) {
-        const size_t i = oldest_evictable_index(protect_long);
+    bool drop_oldest(bool protect_long = false, bool prefer_private = false) {
+        const size_t i = oldest_evictable_index(protect_long, prefer_private);
         if (i == SIZE_MAX) return false;
         bytes_ -= entries_[i].bytes();
         SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
@@ -905,6 +1174,7 @@ private:
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    bool cow_dedup_ = true;    // STRATA_SPILL_COW_DELTA (1: deduplicated physical RAM accounting; 0: legacy logical)
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;

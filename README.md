@@ -1,10 +1,48 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v6 / `0.1.78-rtx4090-ada-v6`, Engine dev `v8` `fbebc72`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** (`8+1` stock experts) at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with native support for **official 2026-12-07 MTP** and **DFlash2**.
+> **Pure C++/CUDA Engine Repository** (v7 / `0.1.78-rtx4090-ada-v7`, Engine dev `v9` `2dfd875`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** (`8+1` stock experts) at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with native support for **official 2026-12-07 MTP** and **DFlash2**.
 
 ---
 
-## What's New in v6 (`v0.1.78-rtx4090-ada-v6` · Engine `v8` `fbebc72` · Hybrid Elastic 1M Edition)
+## What's New in v7 (`v0.1.78-rtx4090-ada-v7` · Engine `v9` `2dfd875` · Multi-Agent & Tiered `sm_89` 0-ULP Edition)
+
+`v7` (`2dfd875`) builds on `v6`'s Hybrid Elastic 1M foundation to deliver **universal AI coding multi-agent acceleration (both shared-prefix and heterogeneous-prefix subagents)** plus **per-tier `sm_89` 0-ULP CUDA optimizations across `16K..1M`** — with **0 expert-slot loss (`5,762–5,783` boot slots)**, **`7/7` `248,320` FP32 logits `0-ULP / KL=0`**, **`6/6` (`1,536/1,536` tok) official Thinking/Non-Thinking/Greedy sampling exact match**, **`16/16` `174K` unaligned parity**, and **`0 errors` in full-engine elastic lifecycle `compute-sanitizer --tool memcheck` (`547.3s`)**.
+
+### Verified v7 (`v9 2dfd875`) vs v6 (`v8 fbebc72`) Bidirectional ABBA & 1M Ladder Gains
+
+| AI-Coding 1M Workload Metric (Official MTP, Zero Manual Env Vars) | v6 / Engine v8 (`fbebc72`) | **v7 / Engine v9 (`2dfd875`)** | Improvement |
+|---|---:|---:|---:|
+| **Multi-Agent Shared-Prefix (`4×70K` + `<2.2K` side) · Trim / Grow / Refill** | `4` / `4` / `292.0 ms` | **`0` / `1` / `0.0 ms`** | **-100% / -75% / -100%** |
+| **Multi-Agent Shared-Prefix · Side TTFT / R2 Inc Prefill / R2 TTFT** | `782.9` / `455.9` / `566.1 ms` | **`636.3` / `411.2` / `530.2 ms`** | **-18.73% / -9.79% (-38.7% under RAM pressure) / -6.34%** |
+| **Heterogeneous Subagents (`115K` Main + `0`-share `35K` Reviewer + `50K` Coder + `<2K`)** | `4` trims, `837.0 ms` side | **`2` trims (`-50%`), `728.9 ms` side (`-12.92%`)** | **0-share Reviewer: `-15.38%` prefill, `+8.13%` E2E; overall R2 E2E `+5.54%`** |
+| **Short & Mid Decode (`15k_greedy` / `70k_nt` Prod ABBA)** | `171.0` / `181.3 t/s` | **`177.6` / `192.6 t/s`** | **+3.86% / +6.26% (`ms/win -4.76%`)** |
+| **Official Sampling Golden Parity (`6×256` @ `seed=42`, `15K/70K`)** | `156.1–180.2 t/s` | **`172.1–191.9 t/s` (`6/6` exact token match)** | **+1.0% to +10.4% on all 6/6 modes** |
+| **174K Tool Loop (`inc_decode` / `think_decode` / `inc_e2e`)** | `176.1` / `166.3 t/s` | **`185.9` / `192.1 t/s`** | **+5.58% / +15.54% / +23.88%** |
+| **244K Long-Context Prod ABBA (`244k_nt`)** | `159.3 t/s` | **`177.0 t/s`** (`ms/win -11.64%`, `gpu_wait -12.78%`) | **+11.11%** |
+| **418K Deep Context (`deep` ABBA / `418k_nt` `gpu_wait`)** | `147.0 t/s` | **`163.2 t/s`** (`ms/win -10.53%`, `gpu_wait -17.07%`) | **+11.02%** |
+| **1.01M (`1,011,806` tok) Single-Process Elastic Ladder Decode** | `101.8 t/s` | **`159.2 t/s`** (`kv_hit 95.03%`, `5,236` slots) | **+56.4%!!** |
+| **1.01M -> 12K Turn-1 Shrink Refill & Graph Recaptures** | `94.9 ms` (`5,758` slots) | **`97.2 ms` (`5,762/5,762` slots, `0` KV miss, `0` drops)** | **`<100 ms` PASS** |
+| **Full-Vocab Logits (`7` Tiers × `248,320` FP32) & `174K` Parity** | Baseline | **`7/7` `0-ULP / KL=0` & `16/16` `p0%4` BIT-EXACT** | **100% 0-ULP Lossless Q8** |
+| **Memory & Kernel Safety (`cuobjdump` + `compute-sanitizer`)** | 59 cubins, 0 LOCAL | **59 cubins (`3,667` funcs), `0` PTX/LOCAL/STACK; `0` memcheck errors (`547.3s`)** | **0 expert-slot loss (`+5.51 MiB` `vhead`)** |
+| **Binary Size (`sm_89-real`)** | 46.50 MiB (`48,762,368 B`) | **47.27 MiB (`49,566,208 B`)** | **~5x smaller than stock** |
+
+### Key Changes Included in v7 (Engine `v9`, 24 Engine Files)
+1. **Parked-Aware `HybridKvPolicy` Trim Debounce (`kv_grow_rules.hpp`, `generate.cpp`, `hybrid_kv_policy_test.cpp`):**
+   - Debounces short (`<16K`) side-request trims (`STRATA_HYBRID_TRIM_DEBOUNCE=2`) whenever a `>=32K` conversation is parked in RAM or SSD (`cur_tier <= 4`, `<=256K`), eliminating multi-agent `128K <-> 16K` ping-pong (`4 -> 0`) while keeping `512K / 1M` on an immediate Turn-1 `<100 ms` bypass (`97.2 ms` full refill).
+2. **CoW Physical RAM Accounting, Non-Destructive SSD Restore & `SPDLT1` Shared-Prefix Delta Spill (`conversation_*.hpp/.cpp`, `generate.cpp`):**
+   - Fixes 4 compounding multi-agent cache bugs: deduplicates shared CoW segments in `ConversationCache::physical_bytes()`; drains async spill + runs private-first `evict_for_ram` (guarding CoW prefix donors) on SSD restore admission; prevents transient `SessionError::memory` from permanently unlinking valid SSD snapshots; adds internal `SPDLT1/SPBAS1` ref-counted shared-prefix delta spill with zero-copy RAM-donor CoW restore (`-72%` peak restore RAM).
+3. **Selective Shared-Prefix Restore & `<=128K` Full-Coverage Prefill Resolve (`prefill.cpp`, `kv_stream.hpp/.cu`, `conversation_snapshot.cpp`, `generate.cpp`):**
+   - Adds `kv_stream_invalidate_from` + bit-verified selective prefix-preserving host restore (`STRATA_SELECTIVE_RESTORE=1`), collapses `<=128K` prefill resolve micro-batches to `res_batch = T` (`STRATA_PF_FULL_RESOLVE=1`), overlaps `host_by_dma` on `m.kv_copy`, trims redundant `relayout()` syncs, and lowers minimum prefill loan chunk to `128` (`STRATA_LOAN_CHUNK_MIN=128`).
+4. **`sm_89` 128K–1M Decode Top-K Occupancy & Intra-Graph Overlap (`qsa_select.cu`, `verify.cpp`, `kv_stream.cu`):**
+   - Auto-enables 0-ULP CUDA-graph-safe `qsa_block_topk_split` on `sm_89` for `max_blocks >= 32768` (`128K+`, scaling from `1..4` CTAs to `132..516` CTAs across 128 SMs, cutting `scores+topk` `-34.6%..-74.4%` and boosting `1.01M` decode `+56.4%`) and moves `pjoin_` after `qsa_kv_resolve` (`STRATA_PJOIN_AFTER_RESOLVE=1`) to overlap `wq + RoPE` with PCIe KV fetch inside the graph.
+5. **Zero-Extra-Weight-VRAM In-Place `vhead_bitplane` 4-Variant Graph Bank (`vhead_bitplane.hpp/.cu`, `native_head.hpp/.cpp`, `verify.hpp/.cpp`, `generate.cpp`, `vhead_bitplane_test.cpp`):**
+   - Repacks the `540,344,320 B` Q8_0 LM head in-place (`[hi_tiled | lo_tiled | d_tiled]`, `0 B` extra weight VRAM, `+5.51 MiB` scratch, `0` expert-slot loss) after `MtpDrafter::load` with bit-exact `unpack_to_host`. Uses a 4-variant graph bank: pure greedy runs in-graph `vhead_bitplane_argmax` (`-0.24 ms/win`, `1.70x–1.81x` head speedup), while sampled/penalized requests run 1-pass coalesced in-graph 0-ULP `vhead_bitplane_full_logits` (`0.59 ms`, zero regression, `6/6` golden sampling exact match).
+6. **0-ULP 128-SM 1-Wave / Zero-Atomic `hc_fused` & Async `PleJobRunner` (`fused_gr.cu`, `verify.hpp`, `verify.cpp`):**
+   - Folds 4-row `inj` into `dim3(16, 8) = 128 CTAs` exact 1-wave `gr_down` (`T=1`, `STRATA_HC_1WAVE=1`) and fuses `gr_mid` into zero-atomic single-CTA `UP_COLS=32` INT8 TC `gr_up` (`STRATA_HC_UP32=1`, `+18.9%` `T=1` / `+4.7%..+9.2%` `T=2..4` in-graph, 0 spills, 0-ULP). Offloads L0 host `PleTable::gather_batch` to a persistent RAII-guarded `PleJobRunner` (`STRATA_PLE_ASYNC=1`) and replaces WDDM `cudaLaunchHostFunc` in `raise_flag_b_ordered` with a 1-thread device write kernel (`STRATA_VERIFY_DM_KERN=1`).
+
+---
+
+## Earlier Highlights (v6: `v0.1.78-rtx4090-ada-v6` · Engine `v8` `fbebc72` · Hybrid Elastic 1M Edition)
 
 `v6` (`fbebc72`) introduces a **single-process, zero-restart, zero-CUDA-Graph-recapture Hybrid Elastic 1M Context architecture (Plan A + Plan B)** under locked **`1M` logical context (`--max-context 1048576 --rope-scaling yarn --rope-scale 4`), `128K` output (`max_tokens=131072`), INT8 KV, 100% lossless `UD-Q8_K_XL`, and official 2026-12-07 `MTP` (`--spec 3 --spec-min-p 0.5`)**.
 
@@ -204,6 +242,15 @@ All RTX 4090 optimizations activate automatically on `sm_89` 24 GiB GPUs with **
 | Env Var | Effect |
 |---|---|
 | `STRATA_SM89_PERF=0` | Revert all baked `sm_89` v1/v2/v3 defaults |
+| `STRATA_HYBRID_TRIM_DEBOUNCE=N` | Parked-aware hybrid trim debounce turns for `<=256K` tiers (default `2`; `0` = immediate trim; `512K/1M` always bypass on Turn 1) |
+| `STRATA_SPILL_COW_DELTA=0` | Disable v7/v9 CoW physical RAM accounting & `SPDLT1` shared-prefix delta SSD spill/restore (default `1`) |
+| `STRATA_SELECTIVE_RESTORE=0` | Disable v7/v9 bit-verified shared-prefix selective host/VRAM restore (default `1`) |
+| `STRATA_PF_FULL_RESOLVE=0` / `STRATA_LOAN_CHUNK_MIN=256` | Disable v7/v9 `<=128K` `res_batch=T` full-coverage resolve / minimal `128`-tok prefill loan (default `1` / `128`) |
+| `STRATA_TOPK_SPLIT=0` / `STRATA_PJOIN_AFTER_RESOLVE=0` | Disable v7/v9 `sm_89` multi-CTA decode Top-K split (`>=32768` blocks) / post-resolve `pjoin_` overlap (default auto / `1`) |
+| `STRATA_VHEAD_INPLACE=0` | Disable v7/v9 zero-extra-weight-VRAM in-place bit-plane LM head & 4-variant graph bank (default `1` on `sm_89`) |
+| `STRATA_HC_1WAVE=0` / `STRATA_HC_UP32=0` | Disable v7/v9 128-SM 1-wave `gr_down` / zero-atomic fused `gr_up` (default `1` / `1`) |
+| `STRATA_PLE_ASYNC=0` / `STRATA_VERIFY_DM_KERN=0` | Disable v7/v9 persistent async `PleJobRunner` / device-kernel `dm_sync` (default `1` / `1`) |
+| `STRATA_KV_SINK_BLOCKS=N` / `STRATA_KV_RECENCY_BLOCKS=N` | Opt-in 2-phase CLOCK sink/recency protection in blocks (default `0` / `0`) |
 | `STRATA_HYBRID_ELASTIC=0` | Disable v6/v8 Hybrid Elastic 1M VMM & dynamic hot KV window (revert to static v5/v7 behavior; default `1` on `sm_89`) |
 | `STRATA_HYBRID_MAX_VRAM_CELLS=N` | Override v6/v8 elastic GPU hot KV window cap in tokens (`32768`..`262144`, default `131072` = `128K`) |
 | `STRATA_RAM_KEEP_GIB=N` | Reserve host RAM for OS + pinned Host KV growth (`14` unlocks full `1.01M` single-process turns on 64 GiB systems) |
@@ -228,7 +275,7 @@ All RTX 4090 optimizations activate automatically on `sm_89` 24 GiB GPUs with **
 ## Quick Start (Windows + Strata Desktop)
 
 ### Option 1: Prebuilt Release (Fastest)
-1. Download `strata-ada-vl-RTX4090-sm89-CUDA13.4-v6.zip` from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
+1. Download `strata-ada-vl-RTX4090-sm89-CUDA13.4-v7.zip` from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
 2. Run the non-destructive installer in PowerShell:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install_4090.ps1
@@ -253,7 +300,7 @@ powershell -ExecutionPolicy Bypass -File scripts\rollback_4090.ps1
 - `engine/` - Standalone C++/CUDA engine source (`q4_lite` geometry)
 - `data/draft_vocab.bin` - 106,299-token EN + Chinese + CJK + Code MTP draft vocabulary
 - `scripts/` - `build_4090.bat`, `install_4090.ps1`, `rollback_4090.ps1`, `bench_dual_4090.py`, `bench_det_ab.py`, `bench_needle_32k.py`, `bench_official_sampling.py`
-- `docs/` - Roofline analysis ([THEORY.md](docs/THEORY.md)) and decision trails: [v1](docs/decision.tsv), [v2](docs/decisions_v2.tsv), [v3](docs/decisions_v3.tsv), [v4](docs/decisions_v4.tsv), [v5](docs/decisions_v5.tsv), [v6](docs/decisions_v6.tsv), [v6.1](docs/decisions_v6_1.tsv), [v7](docs/decisions_v7.tsv), [v8](docs/decisions_v8.tsv)
+- `docs/` - Roofline analysis ([THEORY.md](docs/THEORY.md)) and decision trails: [v1](docs/decision.tsv), [v2](docs/decisions_v2.tsv), [v3](docs/decisions_v3.tsv), [v4](docs/decisions_v4.tsv), [v5](docs/decisions_v5.tsv), [v6](docs/decisions_v6.tsv), [v6.1](docs/decisions_v6_1.tsv), [v7](docs/decisions_v7.tsv), [v8](docs/decisions_v8.tsv), [v9](docs/decisions_v9.tsv)
 
 ## License
 Based on [Niko1221/Strata](https://github.com/Niko1221/Strata). See [LICENSE](LICENSE) and [notices/](notices/) for license and third-party attribution details.

@@ -40,11 +40,26 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include "strata/platform/cpu_relax.hpp"
+
+namespace strata::kernels {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+/// P2-3 (STRATA_VERIFY_DM_KERN): 1-thread device-side monotonic flag raise on copy_ (eliminates WDDM host callback).
+cudaError_t fused_gr_write_flag_max(uint32_t* m_flag, uint32_t value, void* stream);
+/// P2-3 (STRATA_VERIFY_SPIN_DONE): 1-thread device-side mapped sentinel store at end of verify stream.
+cudaError_t fused_gr_write_u32(uint32_t* m_dst, uint32_t value, void* stream);
+#endif
+}  // namespace strata::kernels
 
 namespace strata::core {
 
@@ -690,8 +705,10 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
-    void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
+    bool head_bitplane_used_ = false;     ///< current record_window ran vhead_bitplane_argmax directly into m_out_
+    static constexpr int kGraphVarCount = 4;   ///< bit 0: long-context QSA select; bit 1: full-logits in-graph head
+    int graph_variant(int64_t pos0, int T) const;
+    void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when bitplane skipped it
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -721,10 +738,10 @@ private:
     // set_cyclic: this stage's visits, their hand-offs, the shared itinerary, the visit being recorded / run, and
     // the window graphs of the visits not loaded into exec_ / exec_nr_ (cyc_select swaps them in)
     struct CycGraphs {
-        cudaGraphExec_t exec[2][strata::kernels::kVerifyLongT + 1] = {};
-        cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
-        bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
-        bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec[kGraphVarCount][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec_nr[kGraphVarCount][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched[kGraphVarCount][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched_nr[kGraphVarCount][strata::kernels::kVerifyLongT + 1] = {};
     };
     std::vector<strata::kernels::LoopVisit> cyc_visits_;
     std::vector<float*> cyc_out_;
@@ -801,24 +818,24 @@ private:
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
-    // [sel_long_][T]: 1 is the long-context QSA select (STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
-    // scores; see run()); without it only [0] is ever captured
+    // [sel_long_][T]: bit 0 is long-context QSA select (STRATA_SELECT_LONG=1); bit 1 is full-logits in-graph head
+    // (sampled/penalized requests with in-place bit-plane head so head_logits_ is populated in 1 pass).
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
-    cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_[kGraphVarCount][strata::kernels::kVerifyLongT + 1] = {};
     const strata::spec::TreePlan* active_tree_ = nullptr;
     bool tree_rec_ = false;
     bool tree_seq_gdn_ = false;
-    cudaGraphExec_t exec_tree_[2][strata::spec::TreePlan::kMaxT + 1] = {};
-    cudaGraphExec_t exec_tree_nr_[2][strata::spec::TreePlan::kMaxT + 1] = {};
-    bool launched_tree_[2][strata::spec::TreePlan::kMaxT + 1] = {};
-    bool launched_tree_nr_[2][strata::spec::TreePlan::kMaxT + 1] = {};
+    cudaGraphExec_t exec_tree_[kGraphVarCount][strata::spec::TreePlan::kMaxT + 1] = {};
+    cudaGraphExec_t exec_tree_nr_[kGraphVarCount][strata::spec::TreePlan::kMaxT + 1] = {};
+    bool launched_tree_[kGraphVarCount][strata::spec::TreePlan::kMaxT + 1] = {};
+    bool launched_tree_nr_[kGraphVarCount][strata::spec::TreePlan::kMaxT + 1] = {};
     cudaGraphExec_t commit_tree_exec_ = nullptr;
     int32_t *h_tree_parent_ = nullptr, *m_tree_parent_ = nullptr, *d_tree_parent_ = nullptr;
     uint32_t *h_tree_anc_ = nullptr, *m_tree_anc_ = nullptr, *d_tree_anc_ = nullptr;
     int32_t* step_tree_attn_ = nullptr;
     int32_t *h_tree_commit_ = nullptr, *m_tree_commit_ = nullptr, *d_tree_commit_ = nullptr;
-    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    cudaGraphExec_t exec_nr_[kGraphVarCount][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    bool launched_[kGraphVarCount][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[kGraphVarCount][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
@@ -958,6 +975,159 @@ private:
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    // P2-3 (STRATA_PLE_ASYNC): persistent worker overlapping host/NVMe PleTable::gather_batch with GPU Layer 0.
+    class PleJobRunner {
+    public:
+        PleJobRunner() = default;
+        PleJobRunner(const PleJobRunner&) = delete;
+        PleJobRunner& operator=(const PleJobRunner&) = delete;
+        ~PleJobRunner() { stop(); }
+
+        void stop() {
+            if (worker_.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    stop_ = true;
+                }
+                cv_.notify_one();
+                worker_.join();
+            }
+        }
+
+        void submit(strata::kernels::PleTable* table, const uint32_t* rows, int T, float* out) {
+            if (in_flight_) drain_ignore();
+            if (!worker_.joinable()) {
+                worker_ = std::thread([this] { run_loop(); });
+            }
+            const size_t n_u32 = (size_t) T * (size_t) strata::kernels::PLE_N_HEADS;
+            std::memcpy(rows_buf_, rows, n_u32 * sizeof(uint32_t));
+            table_ = table;
+            t_ = (size_t) T;
+            out_ = out;
+            ok_ = false;
+            err_.clear();
+            in_flight_ = true;
+            const uint64_t next = req_.load(std::memory_order_relaxed) + 1;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                req_.store(next, std::memory_order_release);
+            }
+            cv_.notify_one();
+        }
+
+        bool wait(std::string& err) {
+            if (!in_flight_) return true;
+            const uint64_t target = req_.load(std::memory_order_acquire);
+            uint32_t spins = 0;
+            while (done_.load(std::memory_order_acquire) < target) {
+                strata_cpu_pause();
+                if (++spins >= 4096u) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    done_cv_.wait(lk, [&] { return done_.load(std::memory_order_acquire) >= target; });
+                    break;
+                }
+            }
+            in_flight_ = false;
+            if (!ok_) {
+                err = err_;
+                return false;
+            }
+            return true;
+        }
+
+        void drain_ignore() {
+            if (!in_flight_) return;
+            std::string ignored;
+            (void) wait(ignored);
+        }
+
+    private:
+        void run_loop() {
+            uint64_t seen = 0;
+            for (;;) {
+                uint64_t cur = req_.load(std::memory_order_acquire);
+                if (cur == seen) {
+                    for (int s = 0; s < 4096 && (cur = req_.load(std::memory_order_acquire)) == seen; ++s) {
+                        strata_cpu_pause();
+                    }
+                }
+                if (cur == seen) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait(lk, [&] {
+                        cur = req_.load(std::memory_order_acquire);
+                        return cur != seen || stop_;
+                    });
+                    if (stop_ && cur == seen) return;
+                }
+                std::string local_err;
+                const bool local_ok = table_->gather_batch(rows_buf_, t_, out_, local_err);
+                ok_ = local_ok;
+                if (!local_ok) err_ = std::move(local_err);
+                seen = cur;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    done_.store(cur, std::memory_order_release);
+                }
+                done_cv_.notify_one();
+            }
+        }
+
+        std::mutex mu_;
+        std::condition_variable cv_;
+        std::condition_variable done_cv_;
+        std::atomic<uint64_t> req_{0};
+        std::atomic<uint64_t> done_{0};
+        bool stop_ = false;
+        bool in_flight_ = false;
+        strata::kernels::PleTable* table_ = nullptr;
+        size_t t_ = 0;
+        float* out_ = nullptr;
+        uint32_t rows_buf_[strata::kernels::kVerifyLongT * strata::kernels::PLE_N_HEADS] = {};
+        bool ok_ = false;
+        std::string err_;
+        std::thread worker_;
+    };
+
+    struct PleGuard {
+        PleJobRunner* r = nullptr;
+        ~PleGuard() { if (r != nullptr) r->drain_ignore(); }
+    };
+
+    // P2-3 (STRATA_VERIFY_SPIN_DONE): lazy mapped completion sentinel for bounded user-space spin before stream sync.
+    struct SpinDoneSentinel {
+        uint32_t* h = nullptr;
+        uint32_t* m = nullptr;
+        uint32_t epoch = 0;
+        bool failed = false;
+        ~SpinDoneSentinel() {
+            if (h != nullptr) cudaFreeHost(h);
+            h = nullptr;
+            m = nullptr;
+        }
+        bool ensure() {
+            if (h != nullptr) return true;
+            if (failed) return false;
+            if (cudaHostAlloc((void**) &h, 64, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &m, h, 0) != cudaSuccess) {
+                if (h != nullptr) { cudaFreeHost(h); h = nullptr; }
+                m = nullptr;
+                failed = true;
+                (void) cudaGetLastError();
+                return false;
+            }
+            *(volatile uint32_t*) h = 0u;
+            return true;
+        }
+        uint32_t next_epoch() {
+            ++epoch;
+            if (epoch == 0u) epoch = 1u;
+            return epoch;
+        }
+    };
+
+    PleJobRunner ple_runner_;
+    SpinDoneSentinel spin_done_;
+
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 
