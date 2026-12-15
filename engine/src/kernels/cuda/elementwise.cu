@@ -467,7 +467,7 @@ void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_exper
                const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                unsigned long long* grp_ptr, int32_t* grp_start, int32_t* grp_count,
                int32_t* grp_dst, int32_t* grp_tok, int32_t* grp_out_row, void* stream) {
-    if (n > 256) {   // the caller bounds n by a window's rows x top-10 (at most 160)
+    if (n > 256) {   // the caller bounds n by a window's rows x top-16 (at most 256 for 16-row windows)
         std::fprintf(stderr, "peer_plan: %d entries, at most 256\n", n);
         std::exit(1);
     }
@@ -557,7 +557,8 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     if ((int) threadIdx.x < k) {
         const int32_t id = ids[threadIdx.x];
         ids_out[threadIdx.x] = id;
-        if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+        // Adaptive-pruned tail entries (id < 0) are no-op skips, NOT misses.
+        if (id >= 0 && (d_res == nullptr || id >= n_expert || d_res[id] < 0)) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
         if ((n & 3) == 0 && ((((uintptr_t) x) | ((uintptr_t) x_out)) & 15u) == 0) {

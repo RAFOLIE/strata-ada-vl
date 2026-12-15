@@ -34,8 +34,8 @@ namespace strata::core {
 void set_peer_portable(bool on);
 bool peer_portable();
 
-/// the entries one layer of a window can route (a window's rows x top-10): every array of the autonomous plan holds all of them
-inline constexpr int kPeerPlanCap = strata::kernels::kWindowMaxT * 10;
+/// the entries one layer of a window can route (a window's rows x max top-16): every array of the autonomous plan holds all of them
+inline constexpr int kPeerPlanCap = strata::kernels::kWindowMaxT * 16;
 struct PeerPlanDevice {
     unsigned long long ptr[kPeerPlanCap];
     int32_t start[kPeerPlanCap + 1];

@@ -1162,6 +1162,7 @@ __global__ void route_marginal_stats_kernel(const int32_t* __restrict__ ids, int
     int fresh = 0;
     for (int j = 0; j < k; ++j) {
         const int32_t e = ids[r * k + j];
+        if (e < 0) continue;   // adaptive-pruned tail slot
         bool seen = false;
         for (int j2 = 0; j2 < j && !seen; ++j2) seen = ids[r * k + j2] == e;
         for (int r2 = 0; r2 < r && !seen; ++r2)
@@ -2321,11 +2322,14 @@ namespace {
 // 7+ tokens lost its last entries).  A window of 9..16 rows (up to 160 entries) runs the same kernel on 256 threads;
 // one block size per window class, so a narrow window launches exactly the 128-thread kernel it always did.
 constexpr int kResidentPlanNarrow = 128;
+constexpr int kResidentPlanMaxK =
+    (int) strata::core::kCompiledGeometry.n_expert_used < 16 ? 16 : (int) strata::core::kCompiledGeometry.n_expert_used;
 constexpr int kResidentPlanMax =
-    (kVerifyMaxT * (int) strata::core::kCompiledGeometry.n_expert_used > 512) ? 1024
-    : (kVerifyMaxT > 16 ? 512 : (kVerifyMaxT > kVerifyNarrowT ? 256 : kResidentPlanNarrow));
-static_assert(kVerifyNarrowT * 10 <= kResidentPlanNarrow, "resident_plan: one thread per entry");
-static_assert(kVerifyMaxT * (int) strata::core::kCompiledGeometry.n_expert_used <= kResidentPlanMax, "resident_plan: one thread per entry");
+    (kVerifyMaxT * kResidentPlanMaxK > 512) ? 1024
+    : (kVerifyMaxT * kResidentPlanMaxK > 256 ? 512
+    : (kVerifyMaxT * kResidentPlanMaxK > kResidentPlanNarrow ? 256 : kResidentPlanNarrow));
+static_assert(kVerifyNarrowT * 16 <= kResidentPlanNarrow, "resident_plan: one thread per entry (narrow)");
+static_assert(kVerifyMaxT * kResidentPlanMaxK <= kResidentPlanMax, "resident_plan: one thread per entry");
 // the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 1024 && kResidentPlanMax % 32 == 0, "resident_plan: at most 32 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
@@ -2347,7 +2351,8 @@ __global__ void __launch_bounds__(256) resident_plan_indexed_kernel(
     __syncthreads();
     for (int i = tid; i < n; i += 256) {
         const int e = ids[i];
-        const int slot = e >= 0 && e < n_expert ? res[e] : -1;
+        if (e < 0) continue;   // adaptive-pruned tail entry: no-op skip, NOT a miss
+        const int slot = e < n_expert ? res[e] : -1;
         if (slot >= 0) {
             atomicMin(&first[e], i);
             atomicOr(&mask[e][i >> 5], 1u << (i & 31));
@@ -2433,9 +2438,11 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     if (tid < n) {
         eid = ids[tid];
         s_ids[tid] = eid;
-        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if constexpr (!AllowPartial) {
-            if (slot < 0) atomicOr(&s_bad, 1);
+        if (eid >= 0) {
+            slot = (eid < n_expert) ? res[eid] : -1;
+            if constexpr (!AllowPartial) {
+                if (slot < 0) atomicOr(&s_bad, 1);
+            }
         }
     }
     __syncthreads();
@@ -2453,7 +2460,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     int first_j = tid;
     int rank_in_group = 0;
     int count_same = 0;
-    if (tid < n) {
+    if (tid < n && slot >= 0) {
         for (int j = 0; j < n; ++j) {
             if (s_ids[j] == eid) {
                 if (j < first_j) first_j = j;
@@ -2498,7 +2505,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
-    if (tid < n && (!AllowPartial || slot >= 0)) {
+    if (tid < n && slot >= 0) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -2516,7 +2523,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
             groups += (s_wsum[w] & 0xffff);
             entries += (s_wsum[w] >> 16);
         }
-        const int final_entries = AllowPartial ? entries : n;
+        const int final_entries = entries;
         start[groups] = final_entries;
         start2[0] = final_entries;
         counts[0] = groups;
@@ -2960,7 +2967,8 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
     const int lane = threadIdx.x;
     const int32_t eid = (lane < n) ? ids[lane] : (-2 - lane);
     const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+    // Adaptive-pruned tail entries (eid < 0) are no-op skips, NOT misses.
+    if (__any_sync(0xffffffffu, lane < n && eid >= 0 && slot < 0)) {
         if (lane == 0) {
             if (skip != nullptr) *skip = 0;
             else {
@@ -2978,8 +2986,9 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
 
-    // Fast path for T == 1 (n == k): all k top experts of one token are strictly distinct!
-    if (n == k) {
+    // Fast path for unpruned T == 1 (n == k): all k top experts of one token are strictly distinct!
+    const bool any_pruned = __any_sync(0xffffffffu, lane < n && eid < 0);
+    if (n == k && !any_pruned) {
         if (lane < n) {
             ptr[lane] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
             start[lane] = lane;
@@ -2997,12 +3006,14 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
         return;
     }
 
-    // T == 2..4 (n <= 32): single-cycle Ampere __match_any_sync grouping, zero shared memory, zero barriers!
-    const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
-    const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
-    const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
-    const bool is_first = (lane < n) && (first_j == lane);
-    const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
+    // T == 1..4 (n <= 32, incl. pruned T == 1): single-cycle Ampere __match_any_sync grouping, zero shared memory!
+    const bool valid = (lane < n && eid >= 0);
+    const unsigned active = __ballot_sync(0xffffffffu, valid);
+    const int32_t key = valid ? eid : (-2 - lane);
+    const unsigned match = __match_any_sync(0xffffffffu, key) & active;
+    const int first_j = valid ? (__ffs(match) - 1) : lane;
+    const bool is_first = valid && (first_j == lane);
+    const int rank_in_group = valid ? __popc(match & ((1u << lane) - 1u)) : 0;
     const int my_cnt = is_first ? __popc(match) : 0;
     const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
     int pref = my_pack;
@@ -3019,17 +3030,19 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
-    if (lane < n) {
+    if (valid) {
         const int out_idx = (fj_tot >> 16) + rank_in_group;
         dst[out_idx] = lane;
         tok[out_idx] = lane / k;
     }
-    const int groups = __shfl_sync(0xffffffffu, pref, 31) & 0xffff;
+    const int total_packed = __shfl_sync(0xffffffffu, pref, 31);
+    const int groups = total_packed & 0xffff;
+    const int entries = total_packed >> 16;
     if (lane == 0) {
-        start[groups] = n;
-        start2[0] = n;
+        start[groups] = entries;
+        start2[0] = entries;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = entries;
         counts[2] = 0;
         if (skip != nullptr) { __threadfence(); *skip = ring; }
     }
@@ -3205,12 +3218,15 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
     if (i < n) {
         e = ids[i];
         s_id[i] = e;
-        if (e < 0 || e >= n_expert || res[e] < 0) s_bad = 1;
+        // Adaptive-pruned tail entry (e < 0) is a no-op skip, NOT a miss.
+        if (e >= 0 && (e >= n_expert || res[e] < 0)) s_bad = 1;
     }
     __syncthreads();
     if (s_bad) { if (i == 0) *skip = 0; return; }
-    int first = i, rank = 0, size = 0;
-    if (i < n) {
+    int first = -1, rank = 0, size = 0;
+    const bool valid = (i < n && e >= 0);
+    if (valid) {
+        first = i;
         for (int j = 0; j < n; ++j) {
             const bool same = s_id[j] == e;
             if (same && j < first) first = j;
@@ -3227,7 +3243,7 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
     const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
-    if (i < n) {
+    if (valid) {
         // group of entry i = the number of first occurrences before `first`; its start = their sizes' sum
         int group = 0, gstart = 0;
         for (int j = 0; j < first; ++j)
@@ -3239,15 +3255,17 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
         }
         dst[gstart + rank] = i;
         tok[gstart + rank] = i / k;
-        if (i == 0) {
-            int groups = 0;
-            for (int j = 0; j < n; ++j) groups += s_first[j] == j;
-            start[groups] = n;
-            start2[0] = n;
-            counts[0] = groups;
-            counts[1] = n;
-            counts[2] = 0;
+    }
+    if (i == 0) {
+        int groups = 0, active_n = 0;
+        for (int j = 0; j < n; ++j) {
+            if (s_first[j] == j) { ++groups; active_n += s_size[j]; }
         }
+        start[groups] = active_n;
+        start2[0] = active_n;
+        counts[0] = groups;
+        counts[1] = active_n;
+        counts[2] = 0;
     }
     __threadfence();
     __syncthreads();

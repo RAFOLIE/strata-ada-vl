@@ -78,6 +78,22 @@ public:
     /// --mtp-draft-vocab FILE (opt-in; before bind): the draft head's token subset from FILE instead of
     /// rt/draft_vocab.bin (e.g. data/draft_vocab_en.bin, 40K tokens)
     void set_draft_vocab(const std::string& path) { dvocab_path_ = path; }
+    /// v11 Wave 1 (opt-in; before load): synchronize MTP's MoE router & expert combine with the target model's
+    /// active top-k (8 or 16), normalization mode (0=Stock, 1=TokenAlpha, 2=GlobalAlpha), adaptive pruning
+    /// threshold (>0 prunes ranks 8..k-1 with relative weight < tau to id=-1, weight=0), and global_alpha.
+    /// active_k == 0 keeps the model default (g.n_expert_used).  STRATA_MTP_SYNC_TOPK=0 forces the exact v10
+    /// stock k=g.n_expert_used path regardless of target settings (0 extra VRAM, 0 bit diffs) for QA ablation.
+    void set_moe_routing(int active_k, int norm_mode, float adaptive_tau, float global_alpha) {
+        moe_cfg_set_ = true;
+        moe_active_k_ = active_k;
+        moe_norm_mode_ = norm_mode;
+        moe_adaptive_tau_ = adaptive_tau;
+        moe_global_alpha_ = global_alpha;
+    }
+    int moe_active_k() const { return eff_k_; }
+    int moe_norm_mode() const { return eff_norm_mode_; }
+    float moe_adaptive_tau() const { return eff_adaptive_tau_; }
+    bool moe_sync_active() const { return use_ex_router_; }
     /// DFlash2 shares this drafter's gathered draft-head subset when it is the very same bytes (DF-05): the rows of the main head's vocabulary
     /// subset in the main head's own layout, on `dev`, gathered from `vocab_path`.  False (and the DFlash2 gathers its own) for a Q4_0 copy
     /// (--mtp-q4 head), a repacked Q6_K / Q8_0 subset, a head on another card, another vocabulary file or no subset at all.
@@ -400,6 +416,20 @@ private:
     const int32_t* rr_res_ = nullptr;
     float rr_margin_ = 0.0f;
     int rr_lo_ = 6, rr_hi_ = 9;
+    // v11 Wave 1: runtime MoE top-k / norm-mode / adaptive-pruning sync (defaults keep exact v10 path)
+    bool moe_cfg_set_ = false;
+    int moe_active_k_ = 0;         // 0 = model default (g.n_expert_used)
+    int moe_norm_mode_ = 0;        // 0=Stock, 1=TokenAlpha, 2=GlobalAlpha
+    float moe_adaptive_tau_ = 0.0f;
+    float moe_global_alpha_ = 1.0f;
+    int eff_k_ = 0;                // resolved K for buffer sizing and record_rest/record_rest_slots
+    int eff_norm_mode_ = 0;
+    float eff_adaptive_tau_ = 0.0f;
+    float eff_global_alpha_ = 1.0f;
+    bool use_ex_router_ = false;   // true iff synced non-default 256-expert routing is active
+    int32_t* res_ident_ = nullptr; // device [0..n_expert-1] identity table for resident_hits_plan (only when synced)
+    int32_t* mtp_plan_ = nullptr;  // device plan for resident_hits_plan (skips adaptive-pruned id=-1; only when synced)
+    int64_t mtp_plan_capx_ = 0;    // max_t_ * eff_k_
     float* probs_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' and row_top_prob_split's partials and counters
     uint8_t* top_scratch_ = nullptr;

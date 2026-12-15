@@ -33,6 +33,7 @@
 #pragma once
 
 #include "strata/core/layout.hpp"
+#include "strata/core/sgf_state.hpp"
 #include "strata/core/weights.hpp"
 
 #include "strata/kernels/gr.hpp"
@@ -198,6 +199,8 @@ bool moe_combine_parts(const ModelGeometry& g, int64_t layer, int64_t k, const M
 /// Must be set before capture.  `false` restores the shared expert inside `post[l]` (A/B arm).
 void layer_set_shared_early(bool enabled);
 bool layer_shared_early();
+/// Runtime MoE routing config (Strata v11) for non-batched/fallback moe_route & moe_route_window calls.
+void layer_set_moe_routing(int norm_mode, float adaptive_tau, float global_alpha);
 
 // ================================ the QSA mixer ================================
 
@@ -290,6 +293,9 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+
+    /// Strata v11 Wave 2: GPU-Native Semantic Gravity Field per-layer state (null in elastic/legacy modes).
+    SgfLayerState* sgf = nullptr;
 };
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every

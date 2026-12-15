@@ -175,6 +175,11 @@
 #include "strata/kernels/loop_adapter.hpp"
 #endif
 #include "strata/core/progress.hpp"
+#include "strata/core/sgf_state.hpp"
+#if __has_include("strata/core/sgf_orbital.hpp")
+#include "strata/core/sgf_orbital.hpp"
+#define STRATA_HAVE_SGF_ORBITAL 1
+#endif
 #include "strata/core/stream_watch.hpp"
 #include "strata/core/gpu_pause_time.hpp"
 #include "strata/core/vram_request_notice.hpp"
@@ -873,6 +878,28 @@ struct Options {
     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
     /// publishes exactly this much to pinned memory.
     std::string dump_routing;
+    // Strata v11: runtime MoE top-k expansion + Watch Your Norms Eq. 4 + entropy-gated adaptive pruning
+    int expert_topk = 0;                       ///< --expert-topk 8|16 (STRATA_EXPERT_TOPK; 0 = model default)
+    bool expert_topk_given = false;
+    std::string moe_norm_mode = "stock";       ///< --moe-norm-mode stock|token_alpha|global_alpha (STRATA_MOE_NORM_MODE)
+    bool moe_norm_mode_given = false;
+    float moe_adaptive_topk = 0.0f;            ///< --moe-adaptive-topk <tau> (STRATA_MOE_ADAPTIVE_TOPK; 0 = disabled)
+    bool moe_adaptive_topk_given = false;
+    float moe_global_alpha = 1.15f;            ///< --moe-global-alpha <val> (STRATA_MOE_GLOBAL_ALPHA; default 1.15)
+    bool moe_global_alpha_given = false;
+    // Strata v11 Wave 2: GPU-Native Semantic Gravity Field (--kv-mode sgf; default elastic = 0-ULP unchanged)
+    std::string kv_mode = "elastic";           ///< --kv-mode elastic|sgf (STRATA_KV_MODE)
+    bool kv_mode_given = false;
+    std::string sgf_preset = "wide";           ///< --sgf-preset compact|wide (STRATA_SGF_PRESET)
+    bool sgf_preset_given = false;
+    std::string sgf_dtype = "int8";            ///< --sgf-dtype int8|fp16 (STRATA_SGF_DTYPE)
+    bool sgf_dtype_given = false;
+    float sgf_gamma = 1.0f;                    ///< --sgf-gamma <f> (STRATA_SGF_GAMMA)
+    bool sgf_gamma_given = false;
+    bool sgf_orbital = true;                   ///< --sgf-orbital on|off (STRATA_SGF_ORBITAL)
+    bool sgf_orbital_given = false;
+    int64_t sgf_orbital_budget_mib = 64;       ///< --sgf-orbital-budget-mib <N> (STRATA_SGF_ORBITAL_BUDGET_MIB)
+    bool sgf_orbital_budget_given = false;
     bool no_capture = false;          // run the layers directly instead of replaying graphs
     bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
     bool sync_every_layer = false;
@@ -1312,6 +1339,16 @@ void usage() {
                  "  --native-rope         experimental pinned text-only CUDA rotary arithmetic\n"
                  "  --native-ple-postops  experimental pinned PLE postprojection arithmetic\n"
                  "  --native-router       experimental pinned CUDA 512-expert top-10 routing\n"
+                 "  --expert-topk N       runtime MoE active top-k (0=model default, 8|16; STRATA_EXPERT_TOPK)\n"
+                 "  --moe-norm-mode M     MoE weight norm: stock|token_alpha|global_alpha (STRATA_MOE_NORM_MODE)\n"
+                 "  --moe-adaptive-topk F entropy-gated tail pruning threshold tau >= 0 (0=off; STRATA_MOE_ADAPTIVE_TOPK)\n"
+                 "  --moe-global-alpha F  scale factor for global_alpha mode (default 1.15; STRATA_MOE_GLOBAL_ALPHA)\n"
+                 "  --kv-mode M           KV backend: elastic (default, 0-ULP exact) or sgf (GPU-Native fixed-VRAM; STRATA_KV_MODE)\n"
+                 "  --sgf-preset P        SGF slot layout: compact (5,888 slots) or wide (8,448 slots, default; STRATA_SGF_PRESET)\n"
+                 "  --sgf-dtype D         SGF storage dtype: int8 (default) or fp16 (STRATA_SGF_DTYPE)\n"
+                 "  --sgf-gamma F         SGF mass-log attention bias coefficient (default 1.0; STRATA_SGF_GAMMA)\n"
+                 "  --sgf-orbital M       SGF Orbital Memory KV rehydration: on (default) or off (STRATA_SGF_ORBITAL)\n"
+                 "  --sgf-orbital-budget-mib N  Orbital Memory RAM cap in MiB (default 64; STRATA_SGF_ORBITAL_BUDGET_MIB)\n"
                  "  --cpu-oracle-q8-0     experimental pinned CPU expert quantization and dot reduction\n"
                  "  --native SHARD1      every full-context native path at once (plan v0.3 P1): stream-token,\n"
                  "                       GR MMVF, BF16, head, dense + PLE key, MoE combine, GDN, router, QSA,\n"
@@ -1694,6 +1731,22 @@ struct Drive {
     int l3_top = 4;
 };
 
+template <class Mtp, class = void>
+struct HasMtpSetMoeRouting : std::false_type {};
+template <class Mtp>
+struct HasMtpSetMoeRouting<
+    Mtp, std::void_t<decltype(std::declval<Mtp&>().set_moe_routing(0, 0, 0.0f, 0.0f))>>
+    : std::true_type {};
+
+template <class Mtp>
+void wire_mtp_moe_routing(Mtp& mtp, int active_k, int norm_mode, float adaptive_tau, float global_alpha) {
+    if constexpr (HasMtpSetMoeRouting<Mtp>::value) {
+        mtp.set_moe_routing(active_k, norm_mode, adaptive_tau, global_alpha);
+    } else {
+        (void) mtp; (void) active_k; (void) norm_mode; (void) adaptive_tau; (void) global_alpha;
+    }
+}
+
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
                 float* out) {
     Drive* t = (Drive*) user;
@@ -1716,10 +1769,20 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
             std::fprintf(stderr, "strata generate: the routing trace saw layer %d, outside 0..47\n", layer_idx);
             return;
         }
-        const int32_t rec[2] = {layer_idx, (int32_t) k};
+        int32_t active_ids[64];
+        float active_w[64];
+        int32_t ka = 0;
+        for (int64_t j = 0; j < k && j < 64; ++j) {
+            if (ids[j] >= 0) {
+                active_ids[ka] = ids[j];
+                active_w[ka] = weights[j];
+                ++ka;
+            }
+        }
+        const int32_t rec[2] = {layer_idx, ka};
         std::fwrite(rec, sizeof rec, 1, t->routing);
-        std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
-        std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
+        std::fwrite(active_ids, sizeof(int32_t), (size_t) ka, t->routing);
+        std::fwrite(active_w, sizeof(float), (size_t) ka, t->routing);
     }
 }
 
@@ -1755,12 +1818,18 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
     // them, so records carry unit weights: tools/make_profile.py ranks pairs by routed frequency, which is the
     // signal that matters; a one-shot --dump-routing run records true weights if a weighted ranking is wanted.
     if (t->routing != nullptr && layer >= 0 && layer < strata::core::kCompiledGeometry.n_layers) {
+        static const float one[64] = {};   // k <= 64 in a verify window; zeros read as unit weights
         for (int64_t tok = 0; tok < n_tok; ++tok) {
-            const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
+            int32_t active_ids[64];
+            int32_t ka = 0;
+            const int32_t* tid = ids + tok * k;
+            for (int64_t j = 0; j < k && j < 64; ++j) {
+                if (tid[j] >= 0) active_ids[ka++] = tid[j];
+            }
+            const int32_t rec[2] = {(int32_t) layer, ka};
             std::fwrite(rec, sizeof rec, 1, t->routing);
-            std::fwrite(ids + tok * k, sizeof(int32_t), (size_t) k, t->routing);
-            static const float one[64] = {};   // k <= 64 in a verify window; zeros read as unit weights
-            std::fwrite(one, sizeof(float), (size_t) k, t->routing);
+            std::fwrite(active_ids, sizeof(int32_t), (size_t) ka, t->routing);
+            std::fwrite(one, sizeof(float), (size_t) ka, t->routing);
         }
     }
 }
@@ -4145,6 +4214,87 @@ int main(int argc, char** argv) {
         else if (a == "--native-rope") o.native_rope = true;
         else if (a == "--native-ple-postops") o.native_ple_postops = true;
         else if (a == "--native-router") o.native_router = true;
+        else if (a == "--expert-topk") {
+            const char* v = next("--expert-topk");
+            char* end = nullptr;
+            const long kv = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || kv < 0 || kv > 64) {
+                std::fprintf(stderr, "strata generate: --expert-topk expects 0 (model default), 8, or 16\n");
+                return 2;
+            }
+            o.expert_topk = (int) kv;
+            o.expert_topk_given = true;
+        }
+        else if (a == "--moe-norm-mode") {
+            o.moe_norm_mode = next("--moe-norm-mode");
+            o.moe_norm_mode_given = true;
+        }
+        else if (a == "--moe-adaptive-topk") {
+            const char* v = next("--moe-adaptive-topk");
+            char* end = nullptr;
+            const float tv = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(tv) || tv < 0.0f) {
+                std::fprintf(stderr, "strata generate: --moe-adaptive-topk expects a finite float >= 0\n");
+                return 2;
+            }
+            o.moe_adaptive_topk = tv;
+            o.moe_adaptive_topk_given = true;
+        }
+        else if (a == "--moe-global-alpha") {
+            const char* v = next("--moe-global-alpha");
+            char* end = nullptr;
+            const float av = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(av) || av <= 0.0f) {
+                std::fprintf(stderr, "strata generate: --moe-global-alpha expects a finite float > 0\n");
+                return 2;
+            }
+            o.moe_global_alpha = av;
+            o.moe_global_alpha_given = true;
+        }
+        else if (a == "--kv-mode") {
+            o.kv_mode = next("--kv-mode");
+            o.kv_mode_given = true;
+        }
+        else if (a == "--sgf-preset") {
+            o.sgf_preset = next("--sgf-preset");
+            o.sgf_preset_given = true;
+        }
+        else if (a == "--sgf-dtype") {
+            o.sgf_dtype = next("--sgf-dtype");
+            o.sgf_dtype_given = true;
+        }
+        else if (a == "--sgf-gamma") {
+            const char* v = next("--sgf-gamma");
+            char* end = nullptr;
+            const float gv = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(gv) || gv < 0.0f) {
+                std::fprintf(stderr, "strata generate: --sgf-gamma expects a finite float >= 0\n");
+                return 2;
+            }
+            o.sgf_gamma = gv;
+            o.sgf_gamma_given = true;
+        }
+        else if (a == "--sgf-orbital") {
+            const std::string v = next("--sgf-orbital");
+            if (v == "on" || v == "1" || v == "true") o.sgf_orbital = true;
+            else if (v == "off" || v == "0" || v == "false") o.sgf_orbital = false;
+            else {
+                std::fprintf(stderr, "strata generate: --sgf-orbital expects on|off\n");
+                return 2;
+            }
+            o.sgf_orbital_given = true;
+        }
+        else if (a == "--sgf-orbital-budget-mib") {
+            const char* v = next("--sgf-orbital-budget-mib");
+            char* end = nullptr;
+            const long long mb = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || mb < 4 || mb > 4096) {
+                std::fprintf(stderr, "strata generate: --sgf-orbital-budget-mib expects an integer in [4, 4096]\n");
+                return 2;
+            }
+            o.sgf_orbital_budget_mib = (int64_t) mb;
+            o.sgf_orbital_budget_given = true;
+        }
         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
         else if (a == "--native") o.native_preset = next("--native");
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
@@ -4529,6 +4679,100 @@ int main(int argc, char** argv) {
     }
     if (o.mtp_draft_vocab.empty()) {
         if (const char* v = std::getenv("STRATA_MTP_DRAFT_VOCAB"); v != nullptr && v[0] != '\0') o.mtp_draft_vocab = v;
+    }
+    if (!o.expert_topk_given) {
+        if (const char* v = std::getenv("STRATA_EXPERT_TOPK"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const long kv = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || kv < 0 || kv > 64) {
+                std::fprintf(stderr, "strata generate: STRATA_EXPERT_TOPK='%s' expects 0 (model default), 8, or 16\n", v);
+                return 2;
+            }
+            o.expert_topk = (int) kv;
+        }
+    }
+    if (!o.moe_norm_mode_given) {
+        if (const char* v = std::getenv("STRATA_MOE_NORM_MODE"); v != nullptr && v[0] != '\0') o.moe_norm_mode = v;
+    }
+    if (!o.moe_adaptive_topk_given) {
+        if (const char* v = std::getenv("STRATA_MOE_ADAPTIVE_TOPK"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const float tv = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(tv) || tv < 0.0f) {
+                std::fprintf(stderr, "strata generate: STRATA_MOE_ADAPTIVE_TOPK='%s' expects a finite float >= 0\n", v);
+                return 2;
+            }
+            o.moe_adaptive_topk = tv;
+        }
+    }
+    if (!o.moe_global_alpha_given) {
+        if (const char* v = std::getenv("STRATA_MOE_GLOBAL_ALPHA"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const float av = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(av) || av <= 0.0f) {
+                std::fprintf(stderr, "strata generate: STRATA_MOE_GLOBAL_ALPHA='%s' expects a finite float > 0\n", v);
+                return 2;
+            }
+            o.moe_global_alpha = av;
+        }
+    }
+    if (!o.kv_mode_given) {
+        if (const char* v = std::getenv("STRATA_KV_MODE"); v != nullptr && v[0] != '\0') o.kv_mode = v;
+    }
+    if (!o.sgf_preset_given) {
+        if (const char* v = std::getenv("STRATA_SGF_PRESET"); v != nullptr && v[0] != '\0') o.sgf_preset = v;
+    }
+    if (!o.sgf_dtype_given) {
+        if (const char* v = std::getenv("STRATA_SGF_DTYPE"); v != nullptr && v[0] != '\0') o.sgf_dtype = v;
+    }
+    if (!o.sgf_gamma_given) {
+        if (const char* v = std::getenv("STRATA_SGF_GAMMA"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const float gv = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(gv) || gv < 0.0f) {
+                std::fprintf(stderr, "strata generate: STRATA_SGF_GAMMA='%s' expects a finite float >= 0\n", v);
+                return 2;
+            }
+            o.sgf_gamma = gv;
+        }
+    }
+    if (!o.sgf_orbital_given) {
+        if (const char* v = std::getenv("STRATA_SGF_ORBITAL"); v != nullptr && v[0] != '\0') {
+            const std::string sv(v);
+            if (sv == "on" || sv == "1" || sv == "true") o.sgf_orbital = true;
+            else if (sv == "off" || sv == "0" || sv == "false") o.sgf_orbital = false;
+            else {
+                std::fprintf(stderr, "strata generate: STRATA_SGF_ORBITAL='%s' expects on|off\n", v);
+                return 2;
+            }
+        }
+    }
+    if (!o.sgf_orbital_budget_given) {
+        if (const char* v = std::getenv("STRATA_SGF_ORBITAL_BUDGET_MIB"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const long long mb = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || mb < 4 || mb > 4096) {
+                std::fprintf(stderr, "strata generate: STRATA_SGF_ORBITAL_BUDGET_MIB='%s' expects [4, 4096]\n", v);
+                return 2;
+            }
+            o.sgf_orbital_budget_mib = (int64_t) mb;
+        }
+    }
+    strata::kernels::MoeNormMode moe_norm_mode = strata::kernels::MoeNormMode::Stock;
+    {
+        std::string m = o.moe_norm_mode;
+        for (char& ch : m) ch = (char) std::tolower((unsigned char) ch);
+        if (m.empty() || m == "stock") {
+            moe_norm_mode = strata::kernels::MoeNormMode::Stock;
+        } else if (m == "token_alpha" || m == "token-alpha") {
+            moe_norm_mode = strata::kernels::MoeNormMode::TokenAlpha;
+        } else if (m == "global_alpha" || m == "global-alpha") {
+            moe_norm_mode = strata::kernels::MoeNormMode::GlobalAlpha;
+        } else {
+            std::fprintf(stderr, "strata generate: unknown --moe-norm-mode '%s' (expected stock, token_alpha, or global_alpha)\n",
+                         o.moe_norm_mode.c_str());
+            return 2;
+        }
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
@@ -6165,6 +6409,7 @@ int main(int argc, char** argv) {
     strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
     strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();   // the model file's PLE hash constants when it has them
     int64_t K = g.n_expert_used;
+    bool moe_non_default = false;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -6223,6 +6468,81 @@ int main(int argc, char** argv) {
                              o.native_preset.c_str(), e.what());
                 return 1;
             }
+        }
+        if (o.expert_topk > 0) {
+            const bool k_ok = (o.expert_topk == g.n_expert_used) ||
+                              (g.n_expert == 256 && (o.expert_topk == 8 || o.expert_topk == 16));
+            if (!k_ok) {
+                std::fprintf(stderr, "strata generate: --expert-topk %d is unsupported for n_expert=%lld (default=%lld; 8|16 supported for n_expert=256)\n",
+                             o.expert_topk, (long long) g.n_expert, (long long) g.n_expert_used);
+                return 2;
+            }
+            K = o.expert_topk;
+        }
+        moe_non_default = (K != g.n_expert_used) ||
+                          (moe_norm_mode != strata::kernels::MoeNormMode::Stock) ||
+                          (o.moe_adaptive_topk > 0.0f);
+        if (moe_non_default && g.n_expert != 256) {
+            std::fprintf(stderr, "strata generate: non-default v11 MoE routing requires n_expert=256 (got %lld)\n",
+                         (long long) g.n_expert);
+            return 2;
+        }
+        strata::prefill::Prefill::set_default_active_k((int) K);
+        strata::core::layer_set_moe_routing(static_cast<int>(moe_norm_mode), o.moe_adaptive_topk, o.moe_global_alpha);
+        if (moe_non_default) {
+            const char* mode_s = moe_norm_mode == strata::kernels::MoeNormMode::TokenAlpha ? "token_alpha"
+                               : moe_norm_mode == strata::kernels::MoeNormMode::GlobalAlpha ? "global_alpha" : "stock";
+            std::fprintf(stderr, "strata generate: v11 MoE routing: active_k=%lld (default %lld), norm_mode=%s, adaptive_tau=%.4f, global_alpha=%.4f\n",
+                         (long long) K, (long long) g.n_expert_used, mode_s, o.moe_adaptive_topk, o.moe_global_alpha);
+        }
+        // Strata v11 Wave 2: configure GPU-Native Semantic Gravity Field (--kv-mode sgf).
+        // Default --kv-mode elastic leaves sgf_enabled() == false for 100% 0-ULP Wave 1 parity.
+        {
+            strata::core::SgfConfig scfg{};
+            if (o.kv_mode == "elastic") {
+                scfg.enabled = false;
+            } else if (o.kv_mode == "sgf") {
+                if (!strata::core::sgf_parse_preset(o.sgf_preset.c_str(), scfg.preset)) {
+                    std::fprintf(stderr, "strata generate: --sgf-preset '%s' expects compact|wide\n", o.sgf_preset.c_str());
+                    return 2;
+                }
+                if (!strata::core::sgf_parse_dtype(o.sgf_dtype.c_str(), scfg.dtype)) {
+                    std::fprintf(stderr, "strata generate: --sgf-dtype '%s' expects int8|fp16\n", o.sgf_dtype.c_str());
+                    return 2;
+                }
+                if (g.head_dim != strata::kernels::kSgfHeadDim || g.n_rot != strata::kernels::kSgfNRot ||
+                    (g.n_head % g.n_head_kv) != 0) {
+                    std::fprintf(stderr, "strata generate: --kv-mode sgf requires head_dim=256, n_rot=64 (got %lld, %lld)\n",
+                                 (long long) g.head_dim, (long long) g.n_rot);
+                    return 2;
+                }
+                scfg.enabled = true;
+                scfg.gamma = o.sgf_gamma;
+                scfg.orbital_enabled = o.sgf_orbital;
+                scfg.orbital_budget_mib = o.sgf_orbital_budget_mib;
+                // Under SGF: 0 Host KV streaming, 0 elastic grow/shrink, 0 raw elastic KV conversation cache.
+                o.kv_resident = 0;
+                o.kv_grow = false;
+                o.conversation_cache_mib = 0;
+                strata::core::qsa_set_kv_resident(0);
+#ifdef _WIN32
+                {
+                    const char* raw_res = std::getenv("STRATA_SGF_RAW_RESERVE");
+                    const bool raw_on = raw_res != nullptr && raw_res[0] != '\0' && std::atoi(raw_res) != 0;
+                    if (!raw_on && o.vram_reserve_mib < 640) {
+                        std::fprintf(stderr, "strata generate: SGF Windows WDDM headroom: raising vram_reserve_mib %d -> 640 "
+                                             "(sgf_wddm_reserve_mib=640; STRATA_SGF_RAW_RESERVE=1 disables)\n",
+                                     o.vram_reserve_mib);
+                        o.vram_reserve_mib = 640;
+                        o.vram_reserve_given = true;
+                    }
+                }
+#endif
+            } else {
+                std::fprintf(stderr, "strata generate: --kv-mode '%s' expects elastic|sgf\n", o.kv_mode.c_str());
+                return 2;
+            }
+            strata::core::sgf_set_config(scfg);
         }
         using RST = strata::kernels::RopeScalingType;
         if (!o.rope_scaling.empty()) {
@@ -8449,11 +8769,12 @@ int main(int argc, char** argv) {
         // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
         // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up
         {
+            const bool sgf_on = strata::core::sgf_enabled();
             const char* ev = std::getenv("STRATA_KV_GROW");
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
-            const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
-            const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
+            const bool asked = !sgf_on && (ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow);
+            const bool on = !sgf_on && asked && !multi_gpu && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
@@ -8477,7 +8798,7 @@ int main(int argc, char** argv) {
                     he_asked = true;
 #endif
             }
-            const bool he_elig = !on && he_asked && !multi_gpu && o.kv == "int8" &&
+            const bool he_elig = !sgf_on && !on && he_asked && !multi_gpu && o.kv == "int8" &&
                                  o.kv_resident > 0 && o.kv_resident < o.max_context &&
                                  o.max_context > strata::core::kHybridStepCells &&
                                  !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
@@ -9103,6 +9424,7 @@ int main(int argc, char** argv) {
         // longer window up in parts)
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
+        if (!o.mtp.empty()) wire_mtp_moe_routing(mtp, (int) K, static_cast<int>(moe_norm_mode), o.moe_adaptive_topk, o.moe_global_alpha);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -9237,6 +9559,7 @@ int main(int argc, char** argv) {
                 // STRATA_PIPED_MTP: the slot's proposal is drafted as an asynchronous chain (chain_launch), so the
                 // pipeline goes on while it runs: the chain graphs carry the forcing kernel (a no-op here)
                 if (piped_mtp) d->set_force_capture(true);
+                wire_mtp_moe_routing(*d, (int) K, static_cast<int>(moe_norm_mode), o.moe_adaptive_topk, o.moe_global_alpha);
                 // (mtp_first: the solo drafter is on the first stage's card, so slot b's is carved from its first-stage session)
                 strata::core::SessionState& slot_s = mtp_first ? *bslot_ss[0][(size_t) b] : *bslot_ss.back()[(size_t) b];
                 if (!d->load(o.mtp, draft_geometry, slot_s, pm_drafter_rows(), err, o.mtp_window, &mtp)) {
@@ -14581,6 +14904,7 @@ int main(int argc, char** argv) {
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
+                st.sp.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
@@ -14595,6 +14919,7 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
+            sp.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -15017,6 +15342,7 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
+                    ver_same.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -15032,6 +15358,7 @@ int main(int argc, char** argv) {
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    gs.ver.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
@@ -15088,6 +15415,7 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
+                gs.ver_b.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
@@ -15110,6 +15438,7 @@ int main(int argc, char** argv) {
             }
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
+            ver_b.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -15127,6 +15456,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        ver.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -16346,7 +16676,7 @@ int main(int argc, char** argv) {
         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             ckpt_why.clear();
-            if (o.prompt_cache <= 0 || L < 1) return true;
+            if (o.prompt_cache <= 0 || L < 1 || strata::core::sgf_enabled()) return true;
             for (ConvCheckpoint& c : checks)
                 if ((int64_t) c.ids.size() == L) {
                     c.used = ++check_clock;
@@ -18016,7 +18346,7 @@ int main(int argc, char** argv) {
             ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
             sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
                 if (l < 0 || l >= g.n_layers || n <= 0) return;
-                const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
+                const float per = ram_adapt2.prompt_w * 20.0f * (float) K / (float) n;   // = w x 20 / tokens
                 float* sd = ram_adapt2.seed.data() + l * g.n_expert;
                 for (int64_t i = 0; i < n; ++i)
                     if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
@@ -18203,6 +18533,15 @@ int main(int argc, char** argv) {
 #else
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
 #endif
+            if (strata::core::sgf_enabled() && ss.qsa_alloc > 0) {
+                const auto st = strata::core::sgf_collect_telemetry(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc);
+                const auto& sc = strata::core::sgf_config();
+                std::fprintf(stderr, "strata generate: SGF: kv_mode=sgf preset=%s dtype=%s slots=%d sgf_vram_mib=%.2f "
+                                     "host_kv_mib=0 expert_slots=%lld gamma=%.3f orbital=%s orbital_budget_mib=%lld\n",
+                             strata::core::sgf_preset_name(sc.preset), strata::core::sgf_dtype_name(sc.dtype),
+                             st.total_slots, (double) st.vram_bytes / 1048576.0, (long long) slots_all,
+                             (double) sc.gamma, sc.orbital_enabled ? "on" : "off", (long long) sc.orbital_budget_mib);
+            }
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
                 M.engine("version", STRATA_VERSION);
@@ -18407,6 +18746,36 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         sfx.configure_from_env();   // STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 (Q4-C1): unset = the plain suffix drafter
         if (shadow_codec.encode != nullptr) sfx.set_shadow_codec(shadow_codec);
+#ifdef STRATA_HAVE_SGF_ORBITAL
+        std::unique_ptr<strata::core::SgfOrbitalMemory> serve_orbital;
+        strata::spec::PackBpeCodec serve_orbital_bpe;
+        int64_t serve_orbital_ingested = 0;
+        int32_t serve_orbital_turn = 0;
+        if (strata::core::sgf_enabled() && o.sgf_orbital) {
+            strata::core::OrbitalConfig ocfg{};
+            ocfg.enabled = true;
+            ocfg.budget_bytes = (size_t) o.sgf_orbital_budget_mib << 20;
+            serve_orbital = std::make_unique<strata::core::SgfOrbitalMemory>(ocfg);
+            std::string oerr;
+            const std::string gsrc = !o.native_head_gguf.empty() ? o.native_head_gguf
+                                   : (!o.native_preset.empty() ? o.native_preset
+                                   : (!o.native_dense_gguf.empty() ? o.native_dense_gguf[0] : std::string()));
+            if (!gsrc.empty() && serve_orbital->load_vocab_from_gguf(gsrc, &oerr)) {
+                std::fprintf(stderr, "strata serve: SGF Orbital vocab loaded from GGUF (%s)\n", gsrc.c_str());
+            } else if (!o.pack.empty() && serve_orbital_bpe.load(o.pack, oerr)) {
+                serve_orbital->set_decoder([&serve_orbital_bpe](const int32_t* p, size_t cnt) -> std::string {
+                    std::string out;
+                    serve_orbital_bpe.decode(p, cnt, out);
+                    return out;
+                });
+                std::fprintf(stderr, "strata serve: SGF Orbital vocab fallback to pack BPE (%s)\n", o.pack.c_str());
+            }
+        }
+#endif
+        int turn_sgf_recalled_toks = 0;
+        int64_t turn_sgf_merges_prev = 0;
+        int32_t turn_sgf_absorbs_prev = 0;
+        double turn_sgf_absorb_ms_prev = 0.0;
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
@@ -21719,9 +22088,9 @@ int main(int argc, char** argv) {
             int64_t resume = 0;
             bool from_live = false;
 #ifdef STRATA_WITH_LOOP
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
+            if ((o.prompt_cache > 0 || strata::core::sgf_enabled()) && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
 #else
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            if ((o.prompt_cache > 0 || strata::core::sgf_enabled()) && want_cvec == cvec_cached) {
 #endif
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
@@ -22812,7 +23181,7 @@ int main(int argc, char** argv) {
                     }
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
             // host copies and slots are always current (every writer writes both), so they need nothing
-            if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
+            if (use_mtp && resume > 0 && reread_to <= 0 && !strata::core::sgf_enabled()) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
             if (use_mtp) mtp.set_prompt_len(n);
@@ -24362,6 +24731,107 @@ int main(int argc, char** argv) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
+            turn_sgf_recalled_toks = 0;
+            int64_t sgf_rehyd_split = -1;
+            const bool sgf_req_on = strata::core::sgf_enabled() && ss.qsa_alloc > 0 &&
+                                    ss.qsa_states[ss.qsa_primary()].sgf != nullptr;
+#ifdef STRATA_HAVE_SGF_ORBITAL
+            std::vector<int32_t> sgf_ids32;
+            auto do_sgf_rehydrate = [&](int64_t win_start_pos) -> bool {
+                if (!serve_orbital || !sgf_req_on || sgf_ids32.empty()) return true;
+                const auto& lay = ss.qsa_states[ss.qsa_primary()].sgf->dev.lay;
+                auto plan = serve_orbital->plan_rehydration_from_prompt(
+                    sgf_ids32.data(), sgf_ids32.size(), lay.recalled_cap, lay.anchor_cap, win_start_pos);
+                std::sort(plan.spans.begin(), plan.spans.end(),
+                          [](const strata::core::RehydrationSpan& a, const strata::core::RehydrationSpan& b) {
+                              return a.orig_pos < b.orig_pos;
+                          });
+                std::vector<strata::prefill::Prefill::SgfRehydrateSpan> rspans;
+                const int64_t floor_t = strata::prefill::Prefill::stream_all_min_tokens();
+                int64_t max_span_rt = 0;
+                int64_t max_subfloor = 0;
+                rspans.reserve(plan.spans.size());
+                for (const auto& s0 : plan.spans) {
+                    if (s0.record_tokens.empty()) continue;
+                    strata::prefill::Prefill::SgfRehydrateSpan rs;
+                    rs.prefix_tokens = s0.prefix_tokens.empty() ? nullptr : s0.prefix_tokens.data();
+                    rs.prefix_len = (int64_t) s0.prefix_tokens.size();
+                    rs.record_tokens = s0.record_tokens.data();
+                    rs.record_len = (int64_t) s0.record_tokens.size();
+                    rs.orig_pos = s0.orig_pos;
+                    const int64_t sl = rs.prefix_len + rs.record_len;
+                    if (sl > max_span_rt) max_span_rt = sl;
+                    if (sl < floor_t && sl > max_subfloor) max_subfloor = sl;
+                    rspans.push_back(rs);
+                }
+                if (rspans.empty()) {
+                    strata::core::sgf_recalled_clear_all(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc, main_cs);
+                    cudaStreamSynchronize(main_stream);
+                    turn_sgf_recalled_toks = 0;
+                    return true;
+                }
+                std::string rerr;
+                int64_t lend_toks = 0;
+                if (max_span_rt < floor_t) {
+                    // Normal case: every individual rehydration span runs below stream_all_min();
+                    // pass max_span_rt so loan_rules::tail_need == max_span_rt and reuse_ok triggers
+                    // staged/tailed relayout whenever tail_room < max_span_rt.
+                    lend_toks = std::min<int64_t>(floor_t - 1, std::max<int64_t>(128, max_span_rt));
+                } else if (max_subfloor == 0) {
+                    lend_toks = std::min<int64_t>(max_span_rt, o.prefill_chunk);
+                } else {
+                    // Rare mixed case: spans both >= floor_t and < floor_t -> force chunk >= max_span_rt AND tail >= max_subfloor.
+                    const int64_t want_span = std::min<int64_t>(max_span_rt, o.prefill_chunk);
+                    int64_t c_base = (pf_parts.empty() || pf_parts[0].lent.empty()) ? o.prefill_chunk : pf_parts[0].lent_chunk;
+                    if (c_base < want_span || c_base < floor_t) c_base = o.prefill_chunk;
+                    lend_toks = c_base + max_subfloor;
+                }
+                if (!lend(lend_toks, rerr, 0)) {
+                    std::fprintf(stderr, "strata serve: SGF rehydrate lend failed: %s\n", rerr.c_str());
+                    return true;
+                }
+                if (!sp.run_sgf_rehydrate(rspans, rerr, &turn_sgf_recalled_toks)) {
+                    std::fprintf(stderr, "strata serve: SGF rehydrate failed: %s\n", rerr.c_str());
+                    return false;
+                }
+                return true;
+            };
+            if (sgf_req_on && serve_orbital) {
+                if (resume == 0) {
+                    serve_orbital->reset();
+                    serve_orbital_ingested = 0;
+                    serve_orbital_turn = 0;
+                } else if (serve_orbital_ingested > resume) {
+                    serve_orbital->truncate_to(resume);
+                    serve_orbital_ingested = resume;
+                }
+                sgf_ids32.resize((size_t) n);
+                for (int64_t i = 0; i < n; ++i) sgf_ids32[(size_t) i] = (int32_t) ids[(size_t) i];
+                if (n > serve_orbital_ingested) {
+                    serve_orbital->ingest_tokens(sgf_ids32.data() + serve_orbital_ingested,
+                                                 (size_t) (n - serve_orbital_ingested),
+                                                 serve_orbital_ingested, serve_orbital_turn++);
+                    serve_orbital_ingested = n;
+                }
+                const auto& lay = ss.qsa_states[ss.qsa_primary()].sgf->dev.lay;
+                const int64_t exact_cap = (int64_t) lay.anchor_cap + (int64_t) lay.window_cap;
+                if (n > exact_cap) {
+                    if (resume >= exact_cap && (n - resume) <= (int64_t) lay.window_cap) {
+                        if (!do_sgf_rehydrate(std::max<int64_t>(0, resume - lay.window_cap))) {
+                            std::printf("ERR SGF Orbital Memory rehydration failed\n");
+                            return 1;
+                        }
+                    } else if (n - 2 > std::max(exact_cap, resume)) {
+                        const int64_t qtail = std::min<int64_t>(256, std::max<int64_t>(64, n / 16));
+                        sgf_rehyd_split = std::clamp<int64_t>(n - qtail, std::max(exact_cap, resume), n - 2);
+                        cuts.push_back(sgf_rehyd_split);
+                        std::sort(cuts.begin(), cuts.end());
+                    }
+                } else {
+                    strata::core::sgf_recalled_clear_all(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc, main_cs);
+                }
+            }
+#endif
             int64_t at = read_from;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
@@ -24445,6 +24915,15 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
+#ifdef STRATA_HAVE_SGF_ORBITAL
+                if (sgf_rehyd_split > 0 && at == sgf_rehyd_split && sgf_req_on && serve_orbital) {
+                    const auto& lay = ss.qsa_states[ss.qsa_primary()].sgf->dev.lay;
+                    if (!do_sgf_rehydrate(std::max<int64_t>(0, at - lay.window_cap))) {
+                        std::printf("ERR SGF Orbital Memory rehydration failed\n");
+                        return 1;
+                    }
+                }
+#endif
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
@@ -24636,6 +25115,8 @@ int main(int argc, char** argv) {
             const uint64_t file_bytes0 = src.file_read_bytes();
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t offload0 = drive.d.offload_entries;   // #588
+            const int64_t decode_experts0 = drive.d.route_active_experts;
+            const int64_t decode_rtoks0 = drive.d.route_tokens;
             pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);   // the prompt's windows are not the decode's
             if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
             // ======== --pipeline-windows 2: the decode windows with the two cards overlapped ========
@@ -26360,9 +26841,19 @@ int main(int argc, char** argv) {
                 // (the checkpoints taken while reading it are still good)
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
-                live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+                live_ok = (o.prompt_cache > 0 || sgf_req_on) && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
-            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+#ifdef STRATA_HAVE_SGF_ORBITAL
+                if (sgf_req_on && serve_orbital && !nf_hit && (int64_t) live.size() > serve_orbital_ingested) {
+                    const int64_t gen_n = (int64_t) live.size() - serve_orbital_ingested;
+                    std::vector<int32_t> gen32((size_t) gen_n);
+                    for (int64_t i = 0; i < gen_n; ++i)
+                        gen32[(size_t) i] = (int32_t) live[(size_t) (serve_orbital_ingested + i)];
+                    serve_orbital->ingest_tokens(gen32.data(), gen32.size(), serve_orbital_ingested, serve_orbital_turn++);
+                    serve_orbital_ingested = (int64_t) live.size();
+                }
+#endif
+            } else if (!nf_hit && pp_exact && pp_reached > 0 && (o.prompt_cache > 0 || sgf_req_on) && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
@@ -26759,6 +27250,15 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            if (moe_non_default) {
+                const int64_t req_active_exp = drive.d.route_active_experts - decode_experts0;
+                const int64_t req_rtoks = drive.d.route_tokens - decode_rtoks0;
+                if (req_rtoks > 0) {
+                    std::fprintf(stderr, "strata serve: v11 MoE active_k_mean=%.3f (%lld active / %lld layer-tokens, cap=%lld)\n",
+                                 (double) req_active_exp / (double) req_rtoks,
+                                 (long long) req_active_exp, (long long) req_rtoks, (long long) K);
+                }
+            }
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
@@ -26890,6 +27390,22 @@ int main(int argc, char** argv) {
                                      "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
+            }
+            if (sgf_req_on) {
+                const auto st = strata::core::sgf_collect_telemetry(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc);
+                const auto& sc = strata::core::sgf_config();
+                const int64_t turn_merges = st.merges_total - turn_sgf_merges_prev;
+                const int32_t turn_absorbs = st.absorbs_total - turn_sgf_absorbs_prev;
+                const double turn_abs_ms = st.absorb_ms_total - turn_sgf_absorb_ms_prev;
+                turn_sgf_merges_prev = st.merges_total;
+                turn_sgf_absorbs_prev = st.absorbs_total;
+                turn_sgf_absorb_ms_prev = st.absorb_ms_total;
+                std::fprintf(stderr, "strata serve: SGF: kv_mode=sgf preset=%s dtype=%s slots=%d total_seen=%lld "
+                                     "anchor=%d gist=%d recalled=%d window=%d sgf_recalled_toks=%d sgf_merges=%lld "
+                                     "sgf_absorbs=%d sgf_absorb_ms=%.2f host_kv_mib=0.0\n",
+                             strata::core::sgf_preset_name(sc.preset), strata::core::sgf_dtype_name(sc.dtype),
+                             st.total_slots, (long long) st.total_seen, st.n_anchor, st.n_gist, st.n_recalled,
+                             st.n_window, turn_sgf_recalled_toks, (long long) turn_merges, turn_absorbs, turn_abs_ms);
             }
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
@@ -27133,6 +27649,7 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+        prefill.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -27179,10 +27696,93 @@ int main(int argc, char** argv) {
             if (!kvg_ensure(n_prompt + o.max_new, 64, [] { cudaDeviceSynchronize(); }, {}, {},
                             o.mtp.empty() ? 0 : n_prompt + o.max_new + o.spec)) return 1;
         }
+        if (strata::core::sgf_enabled() && ss.qsa_alloc > 0) {
+            const auto st = strata::core::sgf_collect_telemetry(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc);
+            const auto& sc = strata::core::sgf_config();
+            std::fprintf(stderr, "strata generate: SGF: kv_mode=sgf preset=%s dtype=%s slots=%d sgf_vram_mib=%.2f "
+                                 "host_kv_mib=0 expert_slots=%lld gamma=%.3f orbital=%s orbital_budget_mib=%lld\n",
+                         strata::core::sgf_preset_name(sc.preset), strata::core::sgf_dtype_name(sc.dtype),
+                         st.total_slots, (double) st.vram_bytes / 1048576.0, (long long) xcache.slots(),
+                         (double) sc.gamma, sc.orbital_enabled ? "on" : "off", (long long) sc.orbital_budget_mib);
+        }
         const Clock::time_point tp0 = Clock::now();
-        if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
+        int cli_sgf_recalled_toks = 0;
+        bool cli_prefill_done = false;
+#ifdef STRATA_HAVE_SGF_ORBITAL
+        if (strata::core::sgf_enabled() && o.sgf_orbital && ss.qsa_alloc > 0 &&
+            ss.qsa_states[ss.qsa_primary()].sgf != nullptr) {
+            const auto& lay = ss.qsa_states[ss.qsa_primary()].sgf->dev.lay;
+            const int64_t exact_cap = (int64_t) lay.anchor_cap + (int64_t) lay.window_cap;
+            if (n_batched > exact_cap + 64) {
+                strata::core::OrbitalConfig ocfg{};
+                ocfg.enabled = true;
+                ocfg.budget_bytes = (size_t) o.sgf_orbital_budget_mib << 20;
+                strata::core::SgfOrbitalMemory cli_orbital(ocfg);
+                std::string oerr;
+                const std::string gsrc = !o.native_head_gguf.empty() ? o.native_head_gguf
+                                       : (!o.native_preset.empty() ? o.native_preset
+                                       : (!o.native_dense_gguf.empty() ? o.native_dense_gguf[0] : std::string()));
+                const bool vocab_ok = !gsrc.empty() && cli_orbital.load_vocab_from_gguf(gsrc, &oerr);
+                if (!vocab_ok && cli_bpe_codec.ready()) {
+                    cli_orbital.set_decoder([&cli_bpe_codec](const int32_t* p, size_t cnt) -> std::string {
+                        std::string out;
+                        cli_bpe_codec.decode(p, cnt, out);
+                        return out;
+                    });
+                }
+                std::vector<int32_t> p32(o.tokens.size());
+                for (size_t i = 0; i < o.tokens.size(); ++i) p32[i] = (int32_t) o.tokens[i];
+                cli_orbital.ingest_tokens(p32.data(), p32.size(), 0, 0);
+                const int64_t qtail = std::min<int64_t>(256, std::max<int64_t>(64, n_batched / 16));
+                const int64_t split = std::clamp<int64_t>(n_batched - qtail, exact_cap, n_batched - 1);
+                if (!prefill.run(o.tokens.data(), split, 0, err)) {
+                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    return 1;
+                }
+                auto plan = cli_orbital.plan_rehydration_from_prompt(
+                    p32.data(), p32.size(), lay.recalled_cap, lay.anchor_cap,
+                    std::max<int64_t>(0, split - lay.window_cap));
+                std::sort(plan.spans.begin(), plan.spans.end(),
+                          [](const strata::core::RehydrationSpan& a, const strata::core::RehydrationSpan& b) {
+                              return a.orig_pos < b.orig_pos;
+                          });
+                std::vector<strata::prefill::Prefill::SgfRehydrateSpan> rspans;
+                rspans.reserve(plan.spans.size());
+                for (const auto& s0 : plan.spans) {
+                    if (s0.record_tokens.empty()) continue;
+                    strata::prefill::Prefill::SgfRehydrateSpan rs;
+                    rs.prefix_tokens = s0.prefix_tokens.empty() ? nullptr : s0.prefix_tokens.data();
+                    rs.prefix_len = (int64_t) s0.prefix_tokens.size();
+                    rs.record_tokens = s0.record_tokens.data();
+                    rs.record_len = (int64_t) s0.record_tokens.size();
+                    rs.orig_pos = s0.orig_pos;
+                    rspans.push_back(rs);
+                }
+                if (!rspans.empty() && !prefill.run_sgf_rehydrate(rspans, err, &cli_sgf_recalled_toks)) {
+                    std::fprintf(stderr, "strata generate: SGF rehydrate failed: %s\n", err.c_str());
+                    return 1;
+                }
+                if (n_batched > split && !prefill.run(o.tokens.data() + split, n_batched - split, split, err)) {
+                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    return 1;
+                }
+                cli_prefill_done = true;
+            }
+        }
+#endif
+        if (!cli_prefill_done && !prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (strata::core::sgf_enabled() && ss.qsa_alloc > 0) {
+            const auto st = strata::core::sgf_collect_telemetry(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc);
+            const auto& sc = strata::core::sgf_config();
+            std::fprintf(stderr, "strata generate: SGF prefill: preset=%s dtype=%s total_seen=%lld anchor=%d gist=%d "
+                                 "recalled=%d window=%d sgf_recalled_toks=%d sgf_merges=%lld sgf_absorbs=%d "
+                                 "sgf_absorb_ms=%.2f host_kv_mib=0.0\n",
+                         strata::core::sgf_preset_name(sc.preset), strata::core::sgf_dtype_name(sc.dtype),
+                         (long long) st.total_seen, st.n_anchor, st.n_gist, st.n_recalled, st.n_window,
+                         cli_sgf_recalled_toks, (long long) st.merges_total, st.absorbs_total, st.absorb_ms_total);
         }
         // refill the lent slots from the arena and give them back to the decode tier
         if (borrow != nullptr && o.expert_cache > 0 && xcache.slots() > 0) {
@@ -27542,6 +28142,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        ver.set_moe_routing((int) K, moe_norm_mode, o.moe_adaptive_topk, o.moe_global_alpha);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -28916,6 +29517,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (strata::core::sgf_enabled() && ss.qsa_alloc > 0) {
+        const auto st = strata::core::sgf_collect_telemetry(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc);
+        const auto& sc = strata::core::sgf_config();
+        std::fprintf(stderr, "strata generate: SGF final: kv_mode=sgf preset=%s dtype=%s slots=%d total_seen=%lld "
+                             "anchor=%d gist=%d recalled=%d window=%d sgf_merges=%lld sgf_absorbs=%d "
+                             "sgf_absorb_ms=%.2f host_kv_mib=0.0\n",
+                     strata::core::sgf_preset_name(sc.preset), strata::core::sgf_dtype_name(sc.dtype),
+                     st.total_slots, (long long) st.total_seen, st.n_anchor, st.n_gist, st.n_recalled,
+                     st.n_window, (long long) st.merges_total, st.absorbs_total, st.absorb_ms_total);
+    }
     if (dump != nullptr) std::printf("%-24s %s\n", "logits dumped", o.dump_logits.c_str());
 
     strata::core::session_graphs_free(gr);

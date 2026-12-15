@@ -101,6 +101,8 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/sgf_field.hpp"
+#include "strata/core/sgf_state.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
@@ -1238,7 +1240,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != (int) strata::core::kCompiledGeometry.n_expert_used || g.ssm_state_size != 128 ||
+    const bool k_ok = (ss.k == (int) strata::core::kCompiledGeometry.n_expert_used) ||
+                      (g.n_expert == 256 && (ss.k == 8 || ss.k == 16));
+    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || !k_ok || g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -1265,9 +1269,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     n_vocab_ = wo->ne1;
 
     const strata::kernels::QsaShapes s = shapes_of(g);
-    cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    const bool sgf_on = ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_primary()].sgf != nullptr;
+    cap_ = sgf_on ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    max_blocks_ = sgf_on ? 1 : (ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2);
+    attn_scratch_floats_ = sgf_on
+        ? (int64_t) strata::kernels::sgf_decode_scratch_floats((int) s.n_head, (int) s.head_dim, 1)
+        : (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
@@ -2725,6 +2732,52 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const int64_t qi = qsa_idx[(size_t) l];
 #endif
                 const QsaState& st = ss.qsa_states[qi];
+                if (st.sgf != nullptr && !batch_rec_ && !tree_rec_) {
+                    // Strata v11 Wave 2: GPU-Native SGF QSA decode / speculative verify path (100% graph-capturable).
+                    const WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
+                                    *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
+                                    *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err);
+                    if (!wq || !wk || !wv || !wo || !wqn || !wkn) return false;
+                    if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
+                        !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
+                        return false;
+                    if (!q8_attn) quant_in(xm, (int) N);
+                    stamp(l, 7, grp);
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD, cs);
+                    // Pre-RoPE RMSNorm ONLY on K and Q (Composed RoPE Frame applied on-the-fly inside sgf_decode_attn)
+                    if (native_qsa_enabled()) {
+                        native_qsa_rms_norm_weighted(kcur_ + tb * NKV * HD, (const float*) wkn->data,
+                                                     kcur_ + tb * NKV * HD, (int) HD, (int) (n * NKV), EPS, cs);
+                        native_qsa_rms_norm_weighted(qcur_ + tb * NH * HD, (const float*) wqn->data,
+                                                     qcur_ + tb * NH * HD, (int) HD, (int) (n * NH), EPS, cs);
+                    } else {
+                        rms_norm_weighted(kcur_ + tb * NKV * HD, (const float*) wkn->data, (int) (n * NKV), (int) HD, EPS, cs);
+                        rms_norm_weighted(qcur_ + tb * NH * HD, (const float*) wqn->data, (int) (n * NH), (int) HD, EPS, cs);
+                    }
+                    stamp(l, 8, grp);
+                    sgf_stage_drafts(st.sgf->dev, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, n, cs, tb);
+                    stamp(l, 12, grp);
+                    sgf_decode_attn(st.sgf->dev, qcur_ + tb * NH * HD, n,
+                                    attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, cs, tb);
+                    if (self_commit && tb == 0 && n == 1) {
+                        sgf_commit_drafts_one(st.sgf->dev, cs);
+                    }
+                    stamp(l, 13, grp);
+                    if (native_qsa_enabled()) {
+                        native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
+                                              attn32_ + tb * NH * HD, (int) (n * NH), (int) HD, cs);
+                    } else {
+                        for (int t = tb; t < te; ++t)
+                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s,
+                                               attn32_ + t * NH * HD, cs);
+                    }
+                    stamp(l, 14, grp);
+                    quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                    mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                } else {
 #ifdef STRATA_WITH_LOOP
                 const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
@@ -3446,6 +3499,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
 #endif
+                }
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -3543,13 +3597,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
+        const bool moe_ex = (NE == 256) &&
+                            (K == 16 || moe_norm_mode_ != MoeNormMode::Stock || moe_adaptive_tau_ > 0.0f);
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
-        // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
+        // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) 256 x 8 (or v11 256 x 8|16) for 1+ rows
         const bool route_native_multi = dec_batch && w_router != nullptr &&
                                         w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr &&
-                                        native_router_enabled() &&
-                                        ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+                                        ((native_router_enabled() && ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)))) ||
+                                         (n >= 1 && moe_ex));
+#else
+        const bool route_native_multi = dec_batch && w_router != nullptr &&
+                                        w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr &&
+                                        ((n > 1 && native_router_enabled() && NE == 512 && K == 10) ||
+                                         (n >= 1 && moe_ex));
 #endif
 #ifdef STRATA_WITH_LOOP
         if (has_gate_l && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr) {
@@ -3558,24 +3619,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
                 loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
                               LoopTarget::kMoeGate, n, cs);
-                if (native_router_enabled() && NE == 512 && K == 10)
+                if (moe_ex)
+                    native_router_topk_logits_ex(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
+                                                 moe_norm_mode_, moe_adaptive_tau_, moe_global_alpha_, cs);
+                else if (native_router_enabled() && NE == 512 && K == 10)
                     native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
                 else
                     router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) { err = "verify router (loop): " + std::string(e.what()); return false; }
-#ifdef STRATA_Q4_OPT
         } else if (route_native_multi) {
 #else
-        } else if (dec_batch && n > 1 && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
-                   w_router->data != nullptr && native_router_enabled() && NE == 512 && K == 10) {
-#endif
-#else
-#ifdef STRATA_Q4_OPT
         if (route_native_multi) {
-#else
-        if (dec_batch && n > 1 && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
-            w_router->data != nullptr && native_router_enabled() && NE == 512 && K == 10) {
-#endif
 #endif
             try {
                 if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
@@ -3585,6 +3639,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+                if (moe_ex) {
+                    native_router_topk_logits_ex(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
+                                                 moe_norm_mode_, moe_adaptive_tau_, moe_global_alpha_, cs);
+                } else
 #ifdef STRATA_Q4_OPT
                 if (NE == 256) {   // qwen4-opt: top-8 on the logits; with every expert resident the plan rides in the same launch
                     static const bool route_w64_on = [] {
@@ -4761,10 +4819,30 @@ bool Verifier::capture_commit(std::string& err) {
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
+        const bool sgf_commit_on = ok && ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_primary()].sgf != nullptr;
+        if (sgf_commit_on) {
+            SgfLayerBatch sb{};
+            for (int64_t l = lb_, qi = qsa_index; l < le_; ++l) {
+                if (!is_qsa_layer(g, l)) continue;
+                const QsaState& st = ss.qsa_states[qi];
+                if (st.sgf != nullptr) {
+                    if (sb.n_layers < kSgfMaxLayers) {
+                        sb.layers[sb.n_layers++] = st.sgf->dev;
+                    } else {
+                        sgf_commit_drafts_layers(sb, commit_, cs_);
+                        sb.n_layers = 0;
+                        sb.layers[sb.n_layers++] = st.sgf->dev;
+                    }
+                }
+                ++qi;
+            }
+            if (sb.n_layers > 0) sgf_commit_drafts_layers(sb, commit_, cs_);
+            qsa_batched = true;
+        }
 #ifdef STRATA_WITH_LOOP
-        if (commit_batch_eff && ok && !g_no_batch_kv) {
+        if (!sgf_commit_on && commit_batch_eff && ok && !g_no_batch_kv) {
 #else
-        if (commit_batch && ok && !g_no_batch_kv) {
+        if (!sgf_commit_on && commit_batch && ok && !g_no_batch_kv) {
 #endif
             QsaIndexerLayers il;
             int nq = 0;
@@ -6354,9 +6432,21 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+    const bool sgf_on = ss_->qsa_alloc > 0 && ss_->qsa_states[ss_->qsa_primary()].sgf != nullptr;
     if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
+        if (sgf_on && sgf_maybe_absorb_all_layers(ss_->qsa_states + ss_->qsa_ord0, ss_->qsa_alloc, n_keep, cs_)) {
+            if (!g_commit_async || next_ != nullptr) {
+                const cudaError_t se = cudaStreamSynchronize(cs_);
+                if (se != cudaSuccess) { err = std::string("verify: sgf absorb: ") + cudaGetErrorString(se); return false; }
+            } else {
+                const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+                if (re != cudaSuccess) { err = std::string("verify: sgf absorb event: ") + cudaGetErrorString(re); return false; }
+                (void) cudaStreamQuery(cs_);
+                commit_pending_ = true;
+            }
+        }
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
@@ -6382,6 +6472,9 @@ bool Verifier::commit(int n_keep, std::string& err) {
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+        if (sgf_on) {
+            (void) sgf_maybe_absorb_all_layers(ss_->qsa_states + ss_->qsa_ord0, ss_->qsa_alloc, n_keep, cs_);
+        }
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).

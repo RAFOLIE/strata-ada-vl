@@ -33,6 +33,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/sgf_field.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
@@ -50,7 +51,12 @@
 #include <memory>
 #include <vector>
 namespace strata::core {
-namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
+namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; int g_layer_moe_norm_mode = 0; float g_layer_moe_adaptive_tau = 0.0f; float g_layer_moe_global_alpha = 1.15f; }
+void layer_set_moe_routing(int norm_mode, float adaptive_tau, float global_alpha) {
+    g_layer_moe_norm_mode = norm_mode;
+    g_layer_moe_adaptive_tau = adaptive_tau;
+    g_layer_moe_global_alpha = global_alpha;
+}
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
 constexpr int Q8K_ELEMS_PER_BLOCK = 256;
 constexpr float RMS_EPS = 1e-6f;
@@ -419,7 +425,16 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
-if (native_router_enabled() && g.n_expert == 512 && k == 10) {
+const bool moe_ex = (g.n_expert == 256) &&
+                    (k == 16 || g_layer_moe_norm_mode != 0 || g_layer_moe_adaptive_tau > 0.0f);
+if (moe_ex) {
+    try {
+        native_router_topk_logits_ex(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1,
+                                     static_cast<MoeNormMode>(g_layer_moe_norm_mode),
+                                     g_layer_moe_adaptive_tau, g_layer_moe_global_alpha, stream);
+    } catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+}
+else if (native_router_enabled() && g.n_expert == 512 && k == 10) {
     try { native_router_top10(b.logits, b.ids, b.weights, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 }
@@ -474,7 +489,15 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
                                 g.n_expert, stream);
     else
         bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, logits, g.n_embd, g.n_expert, n, stream);
-    router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
+    if (g.n_expert == 256 && (k == 16 || g_layer_moe_norm_mode != 0 || g_layer_moe_adaptive_tau > 0.0f)) {
+        try {
+            native_router_topk_logits_ex(logits, ids, weights, (int) g.n_expert, (int) k, n,
+                                         static_cast<MoeNormMode>(g_layer_moe_norm_mode),
+                                         g_layer_moe_adaptive_tau, g_layer_moe_global_alpha, stream);
+        } catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+    } else {
+        router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
+    }
     return true;
 }
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,                const float* x, void* stream, std::string& err) {    using namespace strata::kernels;    const LayerView v(tables, layer);    const WeightRef* w_ginp = v.get("ffn_gate_inp_shexp.weight");    const WeightRef* w_sgate = v.get("ffn_gate_shexp.weight");    const WeightRef* w_sup = v.get("ffn_up_shexp.weight");    const WeightRef* w_sdown = v.get("ffn_down_shexp.weight");    const char* missing = !w_ginp ? "ffn_gate_inp_shexp.weight" : !w_sgate ? "ffn_gate_shexp.weight"                          : !w_sup ? "ffn_up_shexp.weight" : !w_sdown ? "ffn_down_shexp.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
@@ -1296,6 +1319,12 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
+    if (sgf_enabled() && ring_cells > 0) {
+        // Under --kv-mode sgf, keep the MTP drafter's small VRAM ring even though g_kv_resident == 0.
+        const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
+        if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }
+        return p;
+    }
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
@@ -1418,8 +1447,25 @@ bool qsa_grow_host(QsaState& st, const ModelGeometry& g, int64_t cells, bool* no
 #endif
 }
 
+namespace {
+std::vector<std::unique_ptr<SgfLayerState>> g_sgf_states;
+
+inline uint64_t sgf_align256_u64(uint64_t n) { return (n + 255ull) & ~255ull; }
+}  // namespace
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
+    if (sgf_enabled() && ring_cells <= 0) {
+        const SgfConfig& scfg = sgf_config();
+        const auto lay = strata::kernels::SgfLayout::make(
+            scfg.preset, scfg.dtype, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, (int) s.n_rot);
+        uint64_t n = 256;  // alignment headroom for 256-byte aligned SGF arrays
+        n += strata::kernels::sgf_field_bytes(lay) + 256;
+        if (with_rope) n += strata::kernels::sgf_rope_table_bytes(strata::kernels::kSgfMaxFramePos, (int) s.n_rot) + 256;
+        n += strata::kernels::qsa_step_bytes() + 16;
+        n += (uint64_t) s.n_head * 4;
+        return align_up16(n) + 256;
+    }
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const bool st_hybrid = g_kv_hybrid && ring_cells <= 0;
     const bool st_q4 = g_kv_q4 && !st_hybrid;
@@ -1448,6 +1494,74 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells, int64_t host_start) {
     const QsaShapes s = qsa_shapes(g);
+    if (sgf_enabled() && ring_cells <= 0) {
+        const SgfConfig& scfg = sgf_config();
+        const auto lay = strata::kernels::SgfLayout::make(
+            scfg.preset, scfg.dtype, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, (int) s.n_rot);
+        st = QsaState{};
+        st.max_cells = max_cells;
+        st.n_pages = 1;
+        st.n_slots = 1;
+        st.kv_mode = 0;
+        st.kv_int8 = (scfg.dtype == strata::kernels::SgfDtype::Int8);
+        st.hybrid_elastic = false;
+        st.idx_pooled_rows = 0;
+
+        Cursor c{(uint8_t*) base};
+        auto take256 = [&](uint64_t bytes) -> uint8_t* {
+            const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(c.p + c.used);
+            const uint64_t pad = (256u - (uint64_t) (cur_addr & 255u)) & 255u;
+            if (pad > 0) (void) c.take_bytes(pad);
+            return c.take_bytes(bytes);
+        };
+
+        const uint64_t rope_half = sgf_align256_u64((uint64_t) strata::kernels::kSgfMaxFramePos *
+                                                    (uint64_t) (s.n_rot / 2) * sizeof(float));
+        if (share_rope != nullptr) {
+            st.cos_tab = share_rope->cos_tab;
+            st.sin_tab = share_rope->sin_tab;
+            st.owns_rope = false;
+        } else {
+            uint8_t* rb = take256(rope_half * 2ull);
+            st.cos_tab = reinterpret_cast<float*>(rb);
+            st.sin_tab = reinterpret_cast<float*>(rb + rope_half);
+            if (!sgf_build_native_rope_table(st.cos_tab, st.sin_tab, strata::kernels::rope_scaling().freq_base,
+                                             strata::kernels::kSgfMaxFramePos, (int) s.n_rot)) {
+                return 0;
+            }
+            // Deliberately do NOT call rope_table_set() with the small SGF table so MTP analytic RoPE
+            // stays valid across all logical positions [0, 1M).
+            st.owns_rope = false;
+        }
+
+        const uint64_t fbytes = strata::kernels::sgf_field_bytes(lay);
+        uint8_t* fb = take256(fbytes);
+        auto sgf = std::make_unique<SgfLayerState>();
+        const uint64_t carved = strata::kernels::sgf_field_carve(
+            lay, fb, st.cos_tab, st.sin_tab, strata::kernels::kSgfMaxFramePos, sgf->dev);
+        sgf->vram_bytes = carved + (share_rope == nullptr ? rope_half * 2ull : 0ull);
+        strata::kernels::sgf_field_zero(sgf->dev, scfg.gamma, nullptr);
+        sgf->reset_host_shadow();
+        st.sgf = sgf.get();
+        g_sgf_states.push_back(std::move(sgf));
+
+        st.step = c.take<int32_t>((uint64_t) strata::kernels::kStepCount);
+        st.attention_status = c.take<int32_t>(1);
+        st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
+        if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4,
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            return 0;
+        }
+        st.host_step[strata::kernels::kStepCount] = 0;
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "strata: SGF state initialization sync failed: %s\n",
+                         cudaGetErrorString(cudaGetLastError()));
+            return 0;
+        }
+        return c.used;
+    }
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
@@ -1653,9 +1767,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
     st.host_cells = 0;
-    if (p.mode != 0 && host_start > 0 && host_start < max_cells && st.kv_int8) {
+    const bool sgf_ring_no_host = sgf_enabled() && ring_cells > 0 && p.mode == 2;
+    if (!sgf_ring_no_host && p.mode != 0 && host_start > 0 && host_start < max_cells && st.kv_int8) {
         if (!qsa_grow_host(st, g, host_start)) return 0;
-    } else if (p.mode != 0) {
+    } else if (!sgf_ring_no_host && p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -1727,6 +1842,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+    if (st.sgf != nullptr) {
+        strata::kernels::sgf_field_zero(st.sgf->dev, sgf_config().gamma, stream);
+        st.sgf->reset_host_shadow();
+        return;
+    }
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
@@ -1782,20 +1902,66 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                                        qsa_shapes(g), stream);
 }
 
-uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;
-// block_q8_0
-n += (uint64_t) g.n_embd * 2;    n += (uint64_t) g.n_head * 2 * g.head_dim * 4;    n += (uint64_t) g.n_head * g.head_dim * 4;    n += (uint64_t) g.n_head_kv * g.head_dim * 4 * 2;    n += (uint64_t) g.idx_key_dim * 4;    n += (uint64_t) g.idx_q_heads * g.idx_key_dim * 4;    n += (uint64_t) max_cells * 4;    n += (uint64_t) cap * 4;    n += (uint64_t) cap * g.n_head_kv * g.head_dim * 2 * 2;    n += (uint64_t) g.n_head * g.head_dim * 4;
-// attn
-n += (uint64_t) g.n_head * g.head_dim * 2;
-// attn16
-n += (uint64_t) g.n_head * g.head_dim * 4;
-// attn32
-n += (uint64_t) q8k_bytes(g.n_head * g.head_dim);
-// attn_q8k
-n += strata::kernels::qsa_decode_attn_scratch_floats(cap, s) * 4 + 16;
-// attn_scratch
-return align_up16(n) + 256;}
-uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    Cursor c{(uint8_t*) base};    b.x_q8k = c.take_bytes(q8k_bytes(g.n_embd));    b.x_q8_0 = c.take_bytes((uint64_t) (g.n_embd / 32) * 34);    b.x_bf16 = c.take<uint16_t>((uint64_t) g.n_embd);    b.q_full = c.take<float>((uint64_t) g.n_head * 2 * g.head_dim);    b.qcur = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.kcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.vcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.idx_raw = c.take<float>((uint64_t) g.idx_key_dim);    b.q_idx = c.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);    b.cell_scores = c.take<float>((uint64_t) max_cells);    b.ids = c.take<int32_t>((uint64_t) cap);    b.k_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.v_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.attn = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn16 = c.take<uint16_t>((uint64_t) g.n_head * g.head_dim);    b.attn32 = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn_q8k = c.take_bytes(q8k_bytes(g.n_head * g.head_dim));    b.attn_scratch = c.take<float>(strata::kernels::qsa_decode_attn_scratch_floats(cap, s));    return c.used;}
+uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {
+    const QsaShapes s = qsa_shapes(g);
+    const bool sgf = sgf_enabled();
+    const int64_t cap = sgf ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    const int64_t score_cells = sgf ? 1 : max_cells;
+    const uint64_t scratch_f = sgf ? strata::kernels::sgf_decode_scratch_floats((int) s.n_head, (int) s.head_dim, 1)
+                                   : strata::kernels::qsa_decode_attn_scratch_floats(cap, s);
+    uint64_t n = 0;
+    n += (uint64_t) q8k_bytes(g.n_embd);
+    n += (uint64_t) (g.n_embd / 32) * 34;
+    // block_q8_0
+    n += (uint64_t) g.n_embd * 2;
+    n += (uint64_t) g.n_head * 2 * g.head_dim * 4;
+    n += (uint64_t) g.n_head * g.head_dim * 4;
+    n += (uint64_t) g.n_head_kv * g.head_dim * 4 * 2;
+    n += (uint64_t) g.idx_key_dim * 4;
+    n += (uint64_t) g.idx_q_heads * g.idx_key_dim * 4;
+    n += (uint64_t) score_cells * 4;
+    n += (uint64_t) cap * 4;
+    n += (uint64_t) cap * g.n_head_kv * g.head_dim * 2 * 2;
+    n += (uint64_t) g.n_head * g.head_dim * 4;
+    // attn
+    n += (uint64_t) g.n_head * g.head_dim * 2;
+    // attn16
+    n += (uint64_t) g.n_head * g.head_dim * 4;
+    // attn32
+    n += (uint64_t) q8k_bytes(g.n_head * g.head_dim);
+    // attn_q8k
+    n += scratch_f * 4 + 16;
+    // attn_scratch
+    return align_up16(n) + 256;
+}
+uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {
+    const QsaShapes s = qsa_shapes(g);
+    const bool sgf = sgf_enabled();
+    const int64_t cap = sgf ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    const int64_t score_cells = sgf ? 1 : max_cells;
+    const uint64_t scratch_f = sgf ? strata::kernels::sgf_decode_scratch_floats((int) s.n_head, (int) s.head_dim, 1)
+                                   : strata::kernels::qsa_decode_attn_scratch_floats(cap, s);
+    Cursor c{(uint8_t*) base};
+    b.x_q8k = c.take_bytes(q8k_bytes(g.n_embd));
+    b.x_q8_0 = c.take_bytes((uint64_t) (g.n_embd / 32) * 34);
+    b.x_bf16 = c.take<uint16_t>((uint64_t) g.n_embd);
+    b.q_full = c.take<float>((uint64_t) g.n_head * 2 * g.head_dim);
+    b.qcur = c.take<float>((uint64_t) g.n_head * g.head_dim);
+    b.kcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);
+    b.vcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);
+    b.idx_raw = c.take<float>((uint64_t) g.idx_key_dim);
+    b.q_idx = c.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);
+    b.cell_scores = c.take<float>((uint64_t) score_cells);
+    b.ids = c.take<int32_t>((uint64_t) cap);
+    b.k_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);
+    b.v_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);
+    b.attn = c.take<float>((uint64_t) g.n_head * g.head_dim);
+    b.attn16 = c.take<uint16_t>((uint64_t) g.n_head * g.head_dim);
+    b.attn32 = c.take<float>((uint64_t) g.n_head * g.head_dim);
+    b.attn_q8k = c.take_bytes(q8k_bytes(g.n_head * g.head_dim));
+    b.attn_scratch = c.take<float>(scratch_f);
+    return c.used;
+}
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //
 // **THE ENGINE SPENDS 1.047 ms PER LAYER WITH THE EXPERTS OFF, AND EVERY COST MODEL IN `bench/` PREDICTS LESS
@@ -1897,7 +2063,85 @@ void stage_timing_report(int64_t n_layers) {
 // needs nothing from the layer it is called for beyond its index.
 static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const float* src, uint64_t off,
                       uint64_t n, void* stream);
-bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    const int64_t meta_lim = (st.hybrid_elastic && st.meta_cells > 0) ? st.meta_cells : st.max_cells;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows (or meta_cells when VMM-mapped). */    if ((int64_t) pos_base + pos >= meta_lim || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the mapped RoPE/meta table (" + std::to_string((long long) meta_lim) + " rows)";        return false;    }    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {
+    if (st.sgf != nullptr) {
+        using namespace strata::kernels;
+        const QsaShapes s = qsa_shapes(g);
+        const LayerView v(tables, layer);
+        const WeightRef* w_attnq = v.get("attn_q.weight");
+        const WeightRef* w_attnk = v.get("attn_k.weight");
+        const WeightRef* w_attnv = v.get("attn_v.weight");
+        const WeightRef* w_attno = v.get("attn_output.weight");
+        const WeightRef* w_qn = v.get("attn_q_norm.weight");
+        const WeightRef* w_kn = v.get("attn_k_norm.weight");
+        const char* missing = !w_attnq ? "attn_q.weight" : !w_attnk ? "attn_k.weight" : !w_attnv ? "attn_v.weight"
+                            : !w_attno ? "attn_output.weight" : !w_qn ? "attn_q_norm.weight"
+                            : !w_kn ? "attn_k_norm.weight" : nullptr;
+        if (missing) { err = v.name(missing) + " is missing"; return false; }
+        if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+            quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
+            quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
+        }
+        SForm f_k, f_v, f_o, f_q;
+        if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;
+        if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;
+        if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;
+        if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;
+        Planes p_k, p_v, p_o, p_q;
+        if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;
+        if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;
+        if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;
+        if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
+        if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,
+                            v.name("attn_k.weight"), stream, err, x)) return false;
+        if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,
+                            v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
+        if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,
+                            v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
+        if (cudaMemcpy2DAsync(b.qcur, (size_t) g.head_dim * 4, b.q_full, (size_t) g.head_dim * 2 * 4,
+                              (size_t) g.head_dim * 4, (size_t) g.n_head, cudaMemcpyDeviceToDevice,
+                              (cudaStream_t) stream) != cudaSuccess) {
+            err = "qsa_layer(sgf): q/gate split failed";
+            return false;
+        }
+        // Pre-RoPE RMSNorm ONLY on K and Q (on-the-fly Composed RoPE happens inside sgf_decode_attn)
+        try {
+            if (native_qsa_enabled()) {
+                native_qsa_rms_norm_weighted(b.kcur, (const float*) w_kn->data, b.kcur, (int) g.head_dim, (int) g.n_head_kv, RMS_EPS, stream);
+                native_qsa_rms_norm_weighted(b.qcur, (const float*) w_qn->data, b.qcur, (int) g.head_dim, (int) g.n_head, RMS_EPS, stream);
+            } else {
+                rms_norm_weighted(b.kcur, (const float*) w_kn->data, (int) g.n_head_kv, (int) g.head_dim, RMS_EPS, stream);
+                rms_norm_weighted(b.qcur, (const float*) w_qn->data, (int) g.n_head, (int) g.head_dim, RMS_EPS, stream);
+            }
+        } catch (const std::exception& error) {
+            err = v.name("qsa_sgf_norm") + ": " + error.what();
+            return false;
+        }
+        sgf_stage_drafts(st.sgf->dev, b.kcur, b.vcur, 1, stream);
+        sgf_decode_attn(st.sgf->dev, b.qcur, 1, b.attn_scratch, b.attn, stream);
+        sgf_commit_drafts_one(st.sgf->dev, stream);
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing((cudaStream_t) stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            (void) st.sgf->note_decode_commit(1, stream);
+        }
+        try {
+            if (native_qsa_enabled()) native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
+            else qsa_gate_apply_f32(b.attn, b.q_full, s, b.attn32, stream);
+        } catch (const std::exception& error) {
+            err = v.name("qsa_gate") + ": " + error.what();
+            return false;
+        }
+        if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
+        if (w_attno->native_data) {
+            if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
+                                g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32)) return false;
+        } else {
+            s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
+                             g.n_head * g.head_dim, g.n_embd, f_o, stream);
+        }
+        return true;
+    }
+    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    const int64_t meta_lim = (st.hybrid_elastic && st.meta_cells > 0) ? st.meta_cells : st.max_cells;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows (or meta_cells when VMM-mapped). */    if ((int64_t) pos_base + pos >= meta_lim || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the mapped RoPE/meta table (" + std::to_string((long long) meta_lim) + " rows)";        return false;    }    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
 const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols) {
     try {
         if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, RMS_EPS, stream);

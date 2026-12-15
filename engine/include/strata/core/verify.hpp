@@ -31,6 +31,7 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/native_router.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -153,6 +154,16 @@ public:
                   int32_t* out, std::string& err);
     /// Diagnostic (STRATA_UBTREE=4): use sequential gdn_step_norm_multi inside tree capture (linear chains only).
     void set_tree_seq_gdn(bool on) { tree_seq_gdn_ = on; }
+    /// Runtime MoE routing config (Strata v11): top-k 8|16, Watch Your Norms Eq. 4 (TokenAlpha) / GlobalAlpha,
+    /// and entropy-gated adaptive pruning r(x) in [8, 16]. Call before init/capture. Propagates to next_ stage.
+    void set_moe_routing(int active_k, strata::kernels::MoeNormMode norm_mode,
+                         float adaptive_tau, float global_alpha) {
+        moe_active_k_ = active_k;
+        moe_norm_mode_ = norm_mode;
+        moe_adaptive_tau_ = adaptive_tau;
+        moe_global_alpha_ = global_alpha;
+        if (next_) next_->set_moe_routing(active_k, norm_mode, adaptive_tau, global_alpha);
+    }
     /// Returns true if the linear CUDA graph for width T (current sel_long_/ar_off_ mode) is already captured.
     bool linear_graph_ready(int T) const {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -1129,6 +1140,10 @@ private:
     SpinDoneSentinel spin_done_;
 
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    int moe_active_k_ = 0;
+    strata::kernels::MoeNormMode moe_norm_mode_ = strata::kernels::MoeNormMode::Stock;
+    float moe_adaptive_tau_ = 0.0f;
+    float moe_global_alpha_ = 1.15f;
 };
 
 }  // namespace strata::core

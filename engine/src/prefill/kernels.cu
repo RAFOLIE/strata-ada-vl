@@ -296,7 +296,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
 //   with moe_combine4_kernel + gr_write_norm_rs_kernel when DM_BF16=false).
 // - Fuses next-half HC inject dot product (xn16 @ w_inj^T) when FUSE_INJ=true (0 atomics, 0 memsets, 0 xn16 re-read).
 // Reloads xv from xs[N] (already in SMEM for exact scalar ss order) after block_sum to keep regs <= 48 and STACK:0.
-template <bool FUSE_INJ, bool FUSE_COMBINE>
+template <bool FUSE_INJ, bool FUSE_COMBINE, int K_ACT = KU>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
 __global__ void __launch_bounds__(256) gr_write_norm_rs_tok_kernel(
 #else
@@ -323,8 +323,8 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
     __shared__ float sh[32];
     __shared__ __align__(16) float xs[N];
     __shared__ float s_sc[HC];
-    __shared__ int64_t s_row[FUSE_COMBINE ? KU : 1];
-    __shared__ float s_w[FUSE_COMBINE ? KU : 1];
+    __shared__ int64_t s_row[FUSE_COMBINE ? K_ACT : 1];
+    __shared__ float s_w[FUSE_COMBINE ? K_ACT : 1];
     __shared__ float s_sg;
     __shared__ float inj_sh[FUSE_INJ ? HC : 1][8];
 
@@ -333,9 +333,9 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 
     if (tid < HC) s_sc[tid] = 2.0f * sigm(inj[t * inj_ld + tid] / (float) HC);
     if constexpr (FUSE_COMBINE) {
-        if (tid < KU) {
-            s_row[tid] = (int64_t) slot[t * KU + tid];
-            s_w[tid] = moe_w[t * KU + tid];
+        if (tid < K_ACT) {
+            s_row[tid] = (int64_t) slot[t * K_ACT + tid];
+            s_w[tid] = moe_w[t * K_ACT + tid];
         }
         if (tid == 0) s_sg = sigm(sg[t]);
     }
@@ -346,8 +346,11 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 #pragma unroll
         for (int k = 0; k < GRW_PER4; ++k) bo_v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         auto accum_expert = [&](int e) {
-            const float we = s_w[e];
             const int64_t r = s_row[e];
+            if constexpr (K_ACT != KU) {
+                if (r < 0) return;   // adaptive-pruned tail slot
+            }
+            const float we = s_w[e];
             const float4* dm4 = reinterpret_cast<const float4*>(dm_ptr + r * N);
 #pragma unroll
             for (int k = 0; k < GRW_PER4; ++k) {
@@ -361,12 +364,12 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
                 }
             }
         };
-        if constexpr (GRW_PER4 <= 2) {
+        if constexpr (GRW_PER4 <= 2 && K_ACT == KU) {
 #pragma unroll
-            for (int e = 0; e < KU; ++e) accum_expert(e);
+            for (int e = 0; e < K_ACT; ++e) accum_expert(e);
         } else {
 #pragma unroll 1
-            for (int e = 0; e < KU; ++e) accum_expert(e);
+            for (int e = 0; e < K_ACT; ++e) accum_expert(e);
         }
         const float g = s_sg;
         const float4* sh4 = reinterpret_cast<const float4*>(shared + t * N);
@@ -2843,6 +2846,7 @@ __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32
     const int64_t r = i / per, j = i % per;
     reinterpret_cast<uint4*>(dst)[r * per + j] = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
 }
+template <int K_ACT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const float* __restrict__ shared,
                                    const float* __restrict__ sg, float* __restrict__ bo, int64_t T,
@@ -2852,16 +2856,20 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* 
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < KU; ++k) {
-        const int64_t r = slot[t * KU + k];
+    for (int k = 0; k < K_ACT; ++k) {
+        const int64_t r = slot[t * K_ACT + k];
+        if constexpr (K_ACT != KU) {
+            if (r < 0) continue;   // adaptive-pruned tail slot
+        }
         const float v = row_sd ? Dm[r * N + d] * row_sd[r] : Dm[r * N + d];   // the product scale_down_rows stored
-        s = fmaf(w[t * KU + k], v, s);
+        s = fmaf(w[t * K_ACT + k], v, s);
     }
     bo[i] = s + shared[i] * sigm(sg[t]);
 }
 
 // W (X5): four columns per thread, one float4 load per slot; the per-element expression and the k order are unchanged
 // (bitwise equal to moe_combine_kernel). Needs 16-byte aligned Dm / shared / bo (N * 4 bytes per row is a multiple of 16).
+template <int K_ACT>
 __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                     const float* __restrict__ w, const float4* __restrict__ shared,
                                     const float* __restrict__ sg, float4* __restrict__ bo, int64_t T,
@@ -2870,22 +2878,39 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
     if (i >= T * (N / 4)) return;
     const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 v[KU];
-    float ww[KU];
+    if constexpr (K_ACT == KU) {
+        float4 v[KU];
+        float ww[KU];
 #pragma unroll
-    for (int k = 0; k < KU; ++k) {
-        ww[k] = w[t * KU + k];
-        const int64_t r = slot[t * KU + k];
-        v[k] = *reinterpret_cast<const float4*>(Dm + r * N + d);
-        if (row_sd) {   // NVFP4 in MMQ: the row's s_down, as moe_combine_kernel applies it
-            const float sd = row_sd[r];
-            v[k] = make_float4(v[k].x * sd, v[k].y * sd, v[k].z * sd, v[k].w * sd);
+        for (int k = 0; k < KU; ++k) {
+            ww[k] = w[t * KU + k];
+            const int64_t r = slot[t * KU + k];
+            v[k] = *reinterpret_cast<const float4*>(Dm + r * N + d);
+            if (row_sd) {   // NVFP4 in MMQ: the row's s_down, as moe_combine_kernel applies it
+                const float sd = row_sd[r];
+                v[k] = make_float4(v[k].x * sd, v[k].y * sd, v[k].z * sd, v[k].w * sd);
+            }
         }
-    }
 #pragma unroll
-    for (int k = 0; k < KU; ++k) {
-        s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
-        s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
+        for (int k = 0; k < KU; ++k) {
+            s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
+            s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
+        }
+    } else {
+        // K_ACT == 16: streaming single-pass FMA keeps 0 register/local spills and skips adaptive-pruned r < 0.
+#pragma unroll 1
+        for (int k = 0; k < K_ACT; ++k) {
+            const int64_t r = slot[t * K_ACT + k];
+            if (r < 0) continue;
+            const float wk = w[t * K_ACT + k];
+            float4 vk = *reinterpret_cast<const float4*>(Dm + r * N + d);
+            if (row_sd) {
+                const float sd = row_sd[r];
+                vk = make_float4(vk.x * sd, vk.y * sd, vk.z * sd, vk.w * sd);
+            }
+            s.x = fmaf(wk, vk.x, s.x); s.y = fmaf(wk, vk.y, s.y);
+            s.z = fmaf(wk, vk.z, s.z); s.w = fmaf(wk, vk.w, s.w);
+        }
     }
     const float g = sigm(sg[t]);
     const float4 sh = shared[i];
@@ -2894,27 +2919,42 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
 
 // moe_combine4_kernel with the expert rows as FP16 (fused::dm_f16_used(): the down kernels wrote 2,560 halves a row): the same fmaf order, the rows
 // widened to FP32 first.  Half the bytes of the layer's rows, read once.  (Round 0215, from the Strix dm16 patch.)
+template <int K_ACT>
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
                                      const float* __restrict__ w, const float4* __restrict__ shared,
                                      const float* __restrict__ sg, float4* __restrict__ bo, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // float4 index
     if (i >= T * (N / 4)) return;
     const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
-    uint2 raw[KU];
-    float ww[KU];
-#pragma unroll
-    for (int k = 0; k < KU; ++k) {
-        ww[k] = w[t * KU + k];
-        const int64_t r = slot[t * KU + k];
-        raw[k] = *reinterpret_cast<const uint2*>(Dm + r * N + d);
-    }
     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (K_ACT == KU) {
+        uint2 raw[KU];
+        float ww[KU];
 #pragma unroll
-    for (int k = 0; k < KU; ++k) {
-        const float a = __half2float(__ushort_as_half((unsigned short) (raw[k].x & 0xffffu))), b = __half2float(__ushort_as_half((unsigned short) (raw[k].x >> 16)));
-        const float c = __half2float(__ushort_as_half((unsigned short) (raw[k].y & 0xffffu))), e = __half2float(__ushort_as_half((unsigned short) (raw[k].y >> 16)));
-        s.x = fmaf(ww[k], a, s.x); s.y = fmaf(ww[k], b, s.y);
-        s.z = fmaf(ww[k], c, s.z); s.w = fmaf(ww[k], e, s.w);
+        for (int k = 0; k < KU; ++k) {
+            ww[k] = w[t * KU + k];
+            const int64_t r = slot[t * KU + k];
+            raw[k] = *reinterpret_cast<const uint2*>(Dm + r * N + d);
+        }
+#pragma unroll
+        for (int k = 0; k < KU; ++k) {
+            const float a = __half2float(__ushort_as_half((unsigned short) (raw[k].x & 0xffffu))), b = __half2float(__ushort_as_half((unsigned short) (raw[k].x >> 16)));
+            const float c = __half2float(__ushort_as_half((unsigned short) (raw[k].y & 0xffffu))), e = __half2float(__ushort_as_half((unsigned short) (raw[k].y >> 16)));
+            s.x = fmaf(ww[k], a, s.x); s.y = fmaf(ww[k], b, s.y);
+            s.z = fmaf(ww[k], c, s.z); s.w = fmaf(ww[k], e, s.w);
+        }
+    } else {
+#pragma unroll 1
+        for (int k = 0; k < K_ACT; ++k) {
+            const int64_t r = slot[t * K_ACT + k];
+            if (r < 0) continue;
+            const float wk = w[t * K_ACT + k];
+            const uint2 rawk = *reinterpret_cast<const uint2*>(Dm + r * N + d);
+            const float a = __half2float(__ushort_as_half((unsigned short) (rawk.x & 0xffffu))), b = __half2float(__ushort_as_half((unsigned short) (rawk.x >> 16)));
+            const float c = __half2float(__ushort_as_half((unsigned short) (rawk.y & 0xffffu))), e = __half2float(__ushort_as_half((unsigned short) (rawk.y >> 16)));
+            s.x = fmaf(wk, a, s.x); s.y = fmaf(wk, b, s.y);
+            s.z = fmaf(wk, c, s.z); s.w = fmaf(wk, e, s.w);
+        }
     }
     const float g = sigm(sg[t]);
     const float4 sh = shared[i];
@@ -3671,22 +3711,30 @@ bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_
 bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                                  uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+                                  uint16_t* xn16_lo, int64_t ldx, bool f16img, int k_act) {
 #if defined(__HIPCC__)
     (void) R; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
     (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) xn16_lo; (void) ldx;
-    (void) f16img;
+    (void) f16img; (void) k_act;
     return false;
 #else
     if (T <= 0) return false;
+    const int eff_k = k_act > 0 ? k_act : KU;
+    if (eff_k != KU && eff_k != 16) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
     if ((eff_ldx & 3) != 0 ||
         (((uintptr_t) R | (uintptr_t) Dm | (uintptr_t) shared | (uintptr_t) w_norm_next) & 15u) != 0 ||
         (((uintptr_t) xn16) & 7u) != 0 || (xn16_lo != nullptr && (((uintptr_t) xn16_lo) & 7u) != 0)) return false;
-    gr_write_norm_rs_tok_kernel<false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
-        eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
+    if (eff_k == KU) {
+        gr_write_norm_rs_tok_kernel<false, true, KU><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
+            eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
+    } else {
+        gr_write_norm_rs_tok_kernel<false, true, 16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
+            eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
+    }
     check("gr_combine_f32_write_norm_rs");
     return true;
 #endif
@@ -3695,22 +3743,30 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
-                                         uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+                                         uint16_t* xn16_lo, int64_t ldx, bool f16img, int k_act) {
 #if defined(__HIPCC__)
     (void) R; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
     (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T;
-    (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
+    (void) stream; (void) xn16_lo; (void) ldx; (void) f16img; (void) k_act;
     return false;
 #else
     if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
+    const int eff_k = k_act > 0 ? k_act : KU;
+    if (eff_k != KU && eff_k != 16) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
     if ((eff_ldx & 3) != 0 ||
         (((uintptr_t) R | (uintptr_t) Dm | (uintptr_t) shared | (uintptr_t) w_norm_next) & 15u) != 0 ||
         (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
-    gr_write_norm_rs_tok_kernel<true, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
-        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
+    if (eff_k == KU) {
+        gr_write_norm_rs_tok_kernel<true, true, KU><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
+            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
+    } else {
+        gr_write_norm_rs_tok_kernel<true, true, 16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
+            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
+    }
     check("gr_combine_f32_write_norm_rs_inject");
     return true;
 #endif
@@ -4059,6 +4115,22 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
         strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
     check("route");
 }
+void route_ex(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int k,
+              strata::kernels::MoeNormMode mode, float adaptive_tau, float global_alpha, void* stream) {
+    const int eff_k = k > 0 ? k : KU;
+    if (eff_k == KU && mode == strata::kernels::MoeNormMode::Stock && adaptive_tau <= 0.0f) {
+        route(logits, ids, weights, T, n_expert, stream);
+        return;
+    }
+    if (n_expert == 256 && (eff_k == 8 || eff_k == 16)) {
+        strata::kernels::native_router_topk_logits_ex(logits, ids, weights, 256, eff_k, (int) T,
+                                                      mode, adaptive_tau, global_alpha, stream);
+        check("route_ex");
+        return;
+    }
+    strata::kernels::router_top10(logits, (int) T, (int) n_expert, eff_k, ids, weights, stream);
+    check("route_ex");
+}
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
     blob_dequant_kernel<false><<<blocks_for((int64_t) BLOB_GU_ROWS * BLOB_ROW_GU + (int64_t) N * BLOB_ROW_D), 256, 0, (cudaStream_t) stream>>>(blob, gu16, down16);
     check("blob_dequant");
@@ -4150,6 +4222,7 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
     check("gather_rows16");
 }
 namespace {
+template <int K_ACT>
 __global__ void moe_combine_peer_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                         const float* __restrict__ w, const float* __restrict__ shared,
                                         const float* __restrict__ sg, const float* __restrict__ peer, int64_t rows_local,
@@ -4159,21 +4232,23 @@ __global__ void moe_combine_peer_kernel(const float* __restrict__ Dm, const int3
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < KU; ++k) {
-        const int32_t r = slot[t * KU + k];
-        if (r < rows_local) s = fmaf(w[t * KU + k], Dm[(int64_t) r * N + d], s);
+    for (int k = 0; k < K_ACT; ++k) {
+        const int32_t r = slot[t * K_ACT + k];
+        if (r >= 0 && r < rows_local) s = fmaf(w[t * K_ACT + k], Dm[(int64_t) r * N + d], s);
     }
     bo[i] = (s + peer[i]) + shared[i] * sigm(sg[t]);
 }
+template <int K_ACT>
 __global__ void peer_scatter_add_kernel(float* __restrict__ sum, const float* __restrict__ rows,
                                         const float* __restrict__ wk, const int32_t* __restrict__ pair, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * N) return;
     const int64_t r = i / N, d = i % N;
     const int32_t p = pair[r];
-    float* o = sum + (int64_t) (p / KU) * N + d;
+    float* o = sum + (int64_t) (p / K_ACT) * N + d;
     *o = fmaf(wk[p], rows[i], *o);
 }
+template <int K_ACT>
 __global__ void moe_combine_peer16_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                           const float* __restrict__ w, const float* __restrict__ shared,
                                           const float* __restrict__ sg, const uint16_t* __restrict__ peer16,
@@ -4183,9 +4258,9 @@ __global__ void moe_combine_peer16_kernel(const float* __restrict__ Dm, const in
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < KU; ++k) {
-        const int32_t r = slot[t * KU + k];
-        if (r < rows_local) s = fmaf(w[t * KU + k], Dm[(int64_t) r * N + d], s);
+    for (int k = 0; k < K_ACT; ++k) {
+        const int32_t r = slot[t * K_ACT + k];
+        if (r >= 0 && r < rows_local) s = fmaf(w[t * K_ACT + k], Dm[(int64_t) r * N + d], s);
     }
     bo[i] = (s + __half2float(__ushort_as_half(peer16[i]))) + shared[i] * sigm(sg[t]);
 }
@@ -4219,9 +4294,14 @@ __global__ void f16_to_f32_wide_kernel(float4* __restrict__ dst, const uint4* __
 }
 }  // namespace
 void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
-                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream) {
-    moe_combine_peer16_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer16,
-                                                                                      rows_local, bo, T);
+                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream, int k_act) {
+    const int eff_k = k_act > 0 ? k_act : KU;
+    if (eff_k == KU)
+        moe_combine_peer16_kernel<KU><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer16,
+                                                                                            rows_local, bo, T);
+    else
+        moe_combine_peer16_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer16,
+                                                                                            rows_local, bo, T);
     check("moe_combine_peer16");
 }
 void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok,
@@ -4243,34 +4323,56 @@ void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
     check("f16_to_f32_wide");
 }
 void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
-                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream) {
-    moe_combine_peer_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer, rows_local,
-                                                                                    bo, T);
+                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream, int k_act) {
+    const int eff_k = k_act > 0 ? k_act : KU;
+    if (eff_k == KU)
+        moe_combine_peer_kernel<KU><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer, rows_local,
+                                                                                          bo, T);
+    else
+        moe_combine_peer_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer, rows_local,
+                                                                                          bo, T);
     check("moe_combine_peer");
 }
-void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream) {
+void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream, int k_act) {
     if (n <= 0) return;
-    peer_scatter_add_kernel<<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n);
+    const int eff_k = k_act > 0 ? k_act : KU;
+    if (eff_k == KU)
+        peer_scatter_add_kernel<KU><<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n);
+    else
+        peer_scatter_add_kernel<16><<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n);
     check("peer_scatter_add");
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream, const float* row_sd) {
+                 int64_t T, void* stream, const float* row_sd, int k_act) {
+    const int eff_k = k_act > 0 ? k_act : KU;
 #ifndef STRATA_W_NO_COMB
     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
-        moe_combine4_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
-            Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
+        if (eff_k == KU)
+            moe_combine4_kernel<KU><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+                Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
+        else
+            moe_combine4_kernel<16><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+                Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
         check("moe_combine");
         return;
     }
 #endif
-    moe_combine_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
+    if (eff_k == KU)
+        moe_combine_kernel<KU><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
+    else
+        moe_combine_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
     check("moe_combine");
 }
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
-                   void* stream) {
+                   void* stream, int k_act) {
     if (T <= 0) return;
-    moe_combine16_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
-        Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
+    const int eff_k = k_act > 0 ? k_act : KU;
+    if (eff_k == KU)
+        moe_combine16_kernel<KU><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+            Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
+    else
+        moe_combine16_kernel<16><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+            Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
     check("moe_combine16");
 }
 void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {

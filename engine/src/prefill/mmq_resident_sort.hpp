@@ -116,6 +116,7 @@ inline void mmq_resident_sort_rows(const int32_t* ids, int64_t routes, int32_t k
     // Preserve token-major/rank-major traversal, hence the original within-expert row order.
     for (int64_t i = 0; i < routes; ++i) {
         const int32_t e = ids[(size_t) i];
+        if (e < 0) { slot[(size_t) i] = -1; continue; }   // adaptive-pruned tail slot
         const int32_t p = fill[(size_t) e]++;
         slot[(size_t) i] = p;
         src[(size_t) p] = (int32_t) (i / k);

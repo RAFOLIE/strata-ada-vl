@@ -1,10 +1,45 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v8 / `0.1.78-rtx4090-ada-v8`, Engine dev `v10` `a13774f26`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** (`8+1` stock experts) at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with native support for **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
+> **Pure C++/CUDA Engine Repository** (v9 / `0.1.78-rtx4090-ada-v9`, Engine dev `v11` `8900537b7`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **runtime MoE `Top-K 8->16 + token_alpha` adaptive routing**, **opt-in 1M fixed-VRAM GPU-Native SGF (`--kv-mode sgf`) + Coding-Aware Orbital Memory**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
 
 ---
 
-## What's New in v8 (`v0.1.78-rtx4090-ada-v8` · Engine `v10` `a13774f26` · BF16 Engram, Coding Profile & Distilled DFlash2 Edition)
+## What's New in v9 (`v0.1.78-rtx4090-ada-v9` · Engine `v11` `8900537b7` · Adaptive Top-K 16 `token_alpha` & 1M GPU-Native SGF Edition)
+
+`v9` (`8900537b7`, 33 pure `engine/` files over `v8 a13774f26`, `+9,423 / -320` lines) preserves **100% 0-ULP default compatibility** on `--kv-mode elastic --expert-topk 8 --moe-norm-mode stock` (`7/7` `248,320` FP32 logits `0` bit diffs / `KL=0`, `5,861` boot expert slots, **0 slot loss**) while introducing two runtime-selectable architectural leaps designed to synergize on a 24 GiB RTX 4090:
+
+1. **Wave 1 — Runtime MoE `Top-K 8->16` + Zero-Overhead *Watch Your Norms* Eq. 4 (`token_alpha`) + Entropy-Gated Adaptive `k in [8, 16]` + MTP Sync + Calibrated `k=16` Profile:**
+   - Algebraically simplifies Watch Your Norms Eq. 4 (`token_alpha`) by reducing only `lane < 8` in `route_topk_logits_ex<256, 16>` (**0 extra `expf`, 0 shared-expert scaling**); entropy-gated tail ranks (`w_raw / denom8 < tau`) emit `ids = -1, weight = 0` and skip all PCIe/CPU/VRAM work.
+   - Synchronizes `MtpDrafter` to `k=16 + token_alpha` (`STRATA_MTP_SYNC_TOPK=1`, `0-ULP / 128-128` verified vs `--draft none`) and ships calibrated `data/expert-profile-40x256-k16.bin` (`+4.87 pp` held-out `rank 9..16` hit rate, `4/4` positive live ABBA `+2.34%`, `70k_think +5.01%`).
+   - **24-Task Verifiable Reasoning/Coding Suite (Python/C++20/Rust/SQLite execution + Math/FSM/JSON verifiers, BF16 PLE):**
+     - Adaptive Pareto knee **`--expert-topk 16 --moe-norm-mode token_alpha --moe-adaptive-topk 0.08`** (`active_k = 12.17`) beats `v8 (k=8)` on every end-to-end axis: **`11/24 -> 13/24 (+8.34 pp)` accuracy**, **`-18.85%` mean thinking tokens (`-32.4%` both-pass)**, **`84.04% -> 85.16%` MTP acceptance**, **`270.51s -> 250.24s (-7.49%)` total wall time**, and **`24.59s -> 19.25s (-21.72%)` seconds per solved hard task**!
+
+2. **Wave 2 — Clean-Room 1M Fixed-VRAM GPU-Native SGF (`--kv-mode sgf`) + Coding-Aware Orbital Memory & KV Rehydration:**
+   - Replaces 10-layer QSA 1M `idx_pooled` VMM, 1M YaRN RoPE tables, and Host INT8 KV PCIe streaming with a compact GPU-resident pre-RoPE Semantic Gravity Field (`wide 8,448` slots = `93.44 MiB` INT8; `compact 5,888` slots = `65.72 MiB` INT8; **`0.0 MiB` Host KV PCIe**).
+   - **36 native `sm_89` SGF CUDA kernels (`0 B LOCAL / 0 B STACK`)**: FP16 Tensor Core `mma.sync.aligned.m16n8k16` SGF Prefill (`pf_512 = 1.414 ms`), 128-CTA `__dp4a` 4-bridge SMEM Absorb (`0.365–0.452 ms`), graph-capturable `NT=1..4` zero-inner-atomic Decode (`dec_T1 = 0.033 ms`, `dec_T4 = 0.067 ms`), balanced `[recalled]` `log_bias` (`STRATA_SGF_RECALL_BIAS_SCALE`), and automatic `640 MiB` Windows WDDM VRAM reserve eliminating WDDM paging.
+   - **Pure host C++20 Coding-Aware Orbital Memory (`sgf_orbital.hpp/.cpp`)**: structural coding anchors, query-scoped update-overwrite chains, 1–2 hop symbol/variable expansion, and per-span GDN-clean KV Rehydration (`10.26–15.30 MiB` RAM at `1M` tokens, `0.022 ms` mean recall, `9/9` whitebox tests PASS).
+
+### Verified v9 (`v11 8900537b7`) `16K -> 1.01M` & Hard Reasoning Gains (vs `v8 / Elastic`)
+
+| Metric (RTX 4090 `sm_89`, Lossless `UD-Q8_K_XL` + BF16 PLE, `1M` Logical Context) | Elastic `k=8` | **SGF `wide` `k=8`** | Elastic `k=16 (tau=0.08)` | **SGF `wide` × `k=16 (tau=0.08)`** |
+|---|---:|---:|---:|---:|
+| **Resident Q8 Expert Slots (`16K -> 1.01M`)** | `5,818 -> 5,293` | **`5,834` constant (`+541`)** | `5,818 -> 5,293` | **`5,821` constant (`+528`)** |
+| **Host KV PCIe Traffic / Free RAM @ `1.01M`** | `2,255.8 MiB` / `4.61 GiB` | **`0.0 MiB` / `20.73 GiB` (`+15.9 GiB`)** | `1,304.0 MiB` / `4.25 GiB` | **`0.0 MiB` / `20.58 GiB` (`+15.9 GiB`)** |
+| **Cold `1.01M` Prefill Speed** | `4,508.6 t/s` | **`7,603.5 t/s` (`+68.6%`, `9.5x` paper)** | `2,839.6 t/s` | **`6,993.1 t/s` (`+146.3% / 2.46x`)** |
+| **`244K` / `512K` / `1.01M` Decode Speed** | `203.2 / 153.2 / 148.7` | `185.2` / **`174.4`** / **`196.5 (+32.2%)`** | `81.1 / 102.8 / 85.3` | **`147.6 (+82%)` / `139.7 (+36%)` / `153.8 (+80%)`** |
+| **24-Task Hard Reasoning/Coding Suite** | `11/24` (`270.5s`, `24.6 s/slv`) | — | **`13/24` (`250.2s`, `19.3 s/slv`, `-18.9%` think)** | `11–13/24` (`180.9 t/s`, `254.5s`) |
+| **`128K–1M` RULER (22 tasks) & `70K–180K` Refactor (6 tasks)** | **`21/22` (95.5%) / `6/6` (100%)** | `11/22` strict (`17/22` evidence; `4/4` multi-key) / **`5/6` (`rbs=0.5`, `3/3` C++20)** | `—` / `5/6` | `—` / `3–4/6` |
+| **Hard Safety & Fidelity Gates (`8900537b7`)** | **7/7 `0-ULP / KL=0`** (`5,861` slots) | **`cuobjdump` 60 cubin / `0` LOCAL/STACK** | **`memcheck` `0 errors` (4 modes)** | **`sgf_field` + `sgf_orbital 9/9` PASS** |
+| **Binary Size (`sm_89-real`)** | 47.29 MiB (`49,589,248 B`) | **48.11 MiB (`50,449,408 B`)** | — | **~5x smaller than stock** |
+
+> **Recommended Mode Selection:**
+> - **Default Exact 1M (`--kv-mode elastic`, 0-ULP):** Best for strict exact needle retrieval (`95.5%` RULER `128K–1M`, `6/6` coding refactor).
+> - **Smart Reasoning & Coding (`--kv-mode elastic --expert-topk 16 --moe-norm-mode token_alpha --moe-adaptive-topk 0.08 --expert-profile data/expert-profile-40x256-k16.bin`):** Higher accuracy (`+8.34 pp`), `-18.9%` thinking tokens, `-21.7%` seconds per solved hard task.
+> - **Ultra-Long `256K–1M` Fast / Low-RAM (`--kv-mode sgf --sgf-preset wide --sgf-orbital on` [+ optional Top-K 16 adapt `0.08` & `STRATA_SGF_RECALL_BIAS_SCALE=0.5` for multi-file refactors]):** Constant `5,821–5,834` Q8 expert slots to `1.01M`, `0 MiB` Host KV PCIe, `+15.9 GiB` free RAM, `7.0K–7.6K tok/s` 1M prefill, and `154–197 tok/s` 1M decode.
+
+---
+
+## Earlier Highlights (v8: `v0.1.78-rtx4090-ada-v8` · Engine `v10` `a13774f26` · BF16 Engram, Coding Profile & Distilled DFlash2 Edition)
 
 `v8` (`a13774f26`, 8 pure `engine/` files changed over `v7 2dfd875`, `+545 / -97` lines) adds **lossless 40.96 GB BF16 Engram/PLE AVX2 + Clock RowCache**, **baked `sm_89` MTP VRAM/PCIe defaults (`+55.5` boot expert slots, `+100` slots @ `1.01M`)**, a **real routing-calibrated coding `expert-profile-40x256-coding.bin`** replacing the upstream uniform dummy placeholder, and **6 zero-defect DFlash2 engine fixes paired with an RTX 4090 on-policy distilled DFlash2 pack** — passing **`7/7` `248,320` FP32 logits `0-ULP / KL=0`**, **`0 errors` in full-engine elastic lifecycle `compute-sanitizer --tool memcheck` (`561.7 s`)**, **`cuobjdump --strict` (`59` `sm_89` cubins, `0` PTX/LOCAL/STACK)**, and **`90/90` DFlash2 requests with `ring missing == 0`**.
 

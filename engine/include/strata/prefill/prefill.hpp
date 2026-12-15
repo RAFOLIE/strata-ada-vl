@@ -17,6 +17,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/kernels/native_router.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -226,6 +227,19 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+
+    /// Strata v11 Wave 2: non-mutating Orbital Memory KV Rehydration prefill pass.
+    struct SgfRehydrateSpan {
+        const int32_t* prefix_tokens = nullptr;
+        int64_t prefix_len = 0;
+        const int32_t* record_tokens = nullptr;
+        int64_t record_len = 0;
+        int64_t orig_pos = 0;
+    };
+    /// Saves/restores GDN & PLE state, clears `[recalled]`, runs a short span-isolated prefill over
+    /// `[prefix | record]` spans (attending only to `[anchor]` + causal intra-span tokens), writes ONLY
+    /// record tokens' pre-RoPE K/V into `[recalled]`, and finalizes `[recalled]` + `[window]` `frame_pos`.
+    bool run_sgf_rehydrate(const std::vector<SgfRehydrateSpan>& spans, std::string& err, int* out_recalled_tokens = nullptr);
     /// SYCL: run eligible neighboring chunks together within this request's checkpoint bounds.
     bool run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
                            int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,
@@ -293,6 +307,14 @@ public:
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
+
+    /// Runtime MoE routing config (Strata v11): active_k (0=model default, 8|16), norm mode, adaptive tau, global alpha.
+    /// Call before init/run. Propagates to next_ stage in a layer split.
+    void set_moe_routing(int active_k, strata::kernels::MoeNormMode norm_mode,
+                         float adaptive_tau, float global_alpha);
+    /// Process-wide active top-k default for Prefill::bytes_needed*() calls before session_init().
+    static void set_default_active_k(int active_k);
+    static int default_active_k();
 
 #ifdef STRATA_WITH_LOOP
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
@@ -444,6 +466,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
+    int moe_active_k_ = 0;
+    strata::kernels::MoeNormMode moe_norm_mode_ = strata::kernels::MoeNormMode::Stock;
+    float moe_adaptive_tau_ = 0.0f;
+    float moe_global_alpha_ = 1.15f;
 };
 
 }  // namespace strata::prefill

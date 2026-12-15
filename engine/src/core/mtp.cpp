@@ -487,6 +487,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         tensors_ = shared->tensors_;
         owns_weights_ = false;
         owns_draft_head_ = false;
+        if (!moe_cfg_set_) {
+            moe_cfg_set_ = shared->moe_cfg_set_;
+            moe_active_k_ = shared->moe_active_k_;
+            moe_norm_mode_ = shared->moe_norm_mode_;
+            moe_adaptive_tau_ = shared->moe_adaptive_tau_;
+            moe_global_alpha_ = shared->moe_global_alpha_;
+        }
     }
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
@@ -954,11 +961,55 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     vram_ += sb;
 
     // ---- buffers
+    // v11 Wave 1: resolve runtime MoE top-k / norm-mode / adaptive-pruning sync.
+    // STRATA_MTP_SYNC_TOPK defaults to 1; =0 forces the exact v10 stock k=g.n_expert_used path for QA ablation.
+    const bool sync_topk_env = [] {
+        const char* v = std::getenv("STRATA_MTP_SYNC_TOPK");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    const int base_k = g.n_expert_used > 0 ? (int) g.n_expert_used : (int) ss.k;
+    const int req_k = moe_active_k_ > 0 ? moe_active_k_ : base_k;
+    const int req_mode = moe_norm_mode_;
+    const float req_tau = moe_adaptive_tau_ > 0.0f ? moe_adaptive_tau_ : 0.0f;
+    const float req_alpha = moe_global_alpha_;
+    const bool target_non_default = (req_k != base_k) || (req_mode != 0) || (req_tau > 0.0f);
+    eff_k_ = base_k;
+    eff_norm_mode_ = 0;
+    eff_adaptive_tau_ = 0.0f;
+    eff_global_alpha_ = 1.0f;
+    use_ex_router_ = false;
+    if (target_non_default) {
+        if (!sync_topk_env) {
+            if (shared == nullptr)
+                std::fprintf(stderr, "strata mtp: STRATA_MTP_SYNC_TOPK=0: keeping stock k=%d routing (target k=%d, mode=%d, tau=%.4f)\n",
+                             base_k, req_k, req_mode, req_tau);
+        } else if (g.n_expert == 256 && (req_k == 8 || req_k == 16)) {
+            if (req_mode < 0 || req_mode > 2) {
+                err = "mtp: unsupported MoE norm mode " + std::to_string(req_mode);
+                return false;
+            }
+            eff_k_ = req_k;
+            eff_norm_mode_ = req_mode;
+            eff_adaptive_tau_ = (req_k > 8) ? req_tau : 0.0f;
+            eff_global_alpha_ = req_alpha;
+            // k == 8 with Stock or TokenAlpha (tau == 0) is mathematically identical to v10 stock <256, 8>;
+            // keep exact v10 path unless k == 16, GlobalAlpha, or adaptive pruning on k == 16.
+            use_ex_router_ = (eff_k_ != base_k) || (eff_norm_mode_ == 2) || (eff_adaptive_tau_ > 0.0f);
+            if (use_ex_router_ && shared == nullptr) {
+                const char* ms = eff_norm_mode_ == 1 ? "token_alpha" : (eff_norm_mode_ == 2 ? "global_alpha" : "stock");
+                std::fprintf(stderr, "strata mtp: synced MoE routing (k=%d, mode=%s, adaptive_tau=%.4f, global_alpha=%.3f, STRATA_MTP_SYNC_TOPK=1)\n",
+                             eff_k_, ms, eff_adaptive_tau_, eff_global_alpha_);
+            }
+        } else if (shared == nullptr) {
+            std::fprintf(stderr, "strata mtp: MoE routing sync skipped (n_expert=%lld, req_k=%d); keeping stock k=%d\n",
+                         (long long) g.n_expert, req_k, base_k);
+        }
+    }
     window_ = (window > 0 && window < max_cells) ? window : 0;
     if (floor_on_ && !mapped(64, (void**) &h_floor_, (void**) &m_floor_)) { err = "mtp: the window floor does not fit"; return false; }
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) eff_k_;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
@@ -1021,6 +1072,17 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) T));
         dummy_inj_ = b.take<float>(HC);
+        mtp_plan_capx_ = (int64_t) (T * K);
+        if (use_ex_router_) {
+            const int64_t capx = mtp_plan_capx_;
+            const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            const int64_t plan_i32 = ptr_off + 4 * capx + (capx + 1);
+            res_ident_ = b.take<int32_t>((uint64_t) g.n_expert);
+            mtp_plan_ = b.take<int32_t>((uint64_t) plan_i32);
+        } else {
+            res_ident_ = nullptr;
+            mtp_plan_ = nullptr;
+        }
     };
     Bump count;
     carve(count);
@@ -1035,6 +1097,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         for (uint64_t t = 0; t < T; ++t)
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
         cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
+    }
+    if (use_ex_router_ && res_ident_ != nullptr) {
+        std::vector<int32_t> ri((size_t) g.n_expert);
+        for (int64_t e = 0; e < g.n_expert; ++e) ri[(size_t) e] = (int32_t) e;
+        cudaMemcpy(res_ident_, ri.data(), ri.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     }
     // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
     // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
@@ -1818,7 +1885,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const int T = 1;
-    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
+    const int64_t N = g.n_embd, HC = g.hc, K = eff_k_ > 0 ? (int64_t) eff_k_ : ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const int32_t* step = step_ + step_row * 4;
@@ -1922,7 +1989,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
+        if (use_ex_router_) {
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+            native_router_topk_logits_ex(logits_, ids_, w_, (int) g.n_expert, (int) K, T,
+                                         static_cast<MoeNormMode>(eff_norm_mode_), eff_adaptive_tau_, eff_global_alpha_, cs);
+        } else if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         }
@@ -1945,28 +2016,47 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
         g_mp.stamp(9, cs);
+        const unsigned long long* gp = grp_ptr_;
+        const int32_t* gs_arr = grp_start_;
+        const int32_t* gn = grp_counts_;
+        const int32_t* edst = hit_dst_;
+        const int32_t* etok = hit_slot_;
+        auto build_groups = [&](int64_t blob_bytes) {
+            if (use_ex_router_) {
+                // resident_hits_plan safely skips adaptive-pruned entries (ids[i] < 0) with 0 OOB reads or wasted launches.
+                resident_hits_plan(ids_, (int) (T * K), (int) K, res_ident_, (int) g.n_expert, experts_, nullptr,
+                                   (long long) blob_bytes, mtp_plan_, (long long) mtp_plan_capx_, cs);
+                const int64_t capx = mtp_plan_capx_;
+                const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+                gn = mtp_plan_;
+                gs_arr = mtp_plan_ + 4;
+                edst = gs_arr + capx + 1;
+                etok = edst + capx;
+                gp = (const unsigned long long*) (mtp_plan_ + ptr_off);
+            } else {
+                moe_group_resident(ids_, (int) (T * K), (int) K, experts_, blob_bytes, grp_ptr_,
+                                   grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            }
+        };
 #if defined(STRATA_HAVE_Q4S)
         if (q4s_experts_) {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_bytes_, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            build_groups((int64_t) expert_blob_bytes_);
             strata::kernels::q4s_fwht128(mixed_, q4s_xr_, T, (int) N, cs);
-            strata::kernels::q4s_expert_grouped(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+            strata::kernels::q4s_expert_grouped(gp, gs_arr, gn, edst, etok,
                                                 (int64_t) T * K, (int64_t) T * K, q4s_xr_, hit_scratch_, parts_,
                                                 (int) N, (int) g.n_ff, cs);
         } else if (native_experts_) {
 #else
         if (native_experts_) {
 #endif
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            build_groups((int64_t) expert_layout_.bytes);
             if (!q8_mlp) native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
-            native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+            native_expert_grouped(expert_layout_, gp, gs_arr, gn, edst, etok,
                                   (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
         } else {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            build_groups((int64_t) strata::kernels::cpu::BLOB);
             quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+            moe_grouped_s2(gp, gs_arr, gn, edst, etok, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                            hit_xs_, hit_scratch_, parts_, cs);
         }
         g_mp.stamp(10, cs);
@@ -2846,6 +2936,9 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
         if (sl->coupled_active_ || sl->cell_floor_enabled() || sl->chain_live_ || sl->experts_lent_) return false;
         if (sl->rr_res_ != nullptr) return false;
         if (sl->hnorm_stream_ != hnorm_stream_ || sl->q4_ != q4_ || sl->q4_head_ != q4_head_) return false;
+        if (sl->eff_k_ != eff_k_ || sl->eff_norm_mode_ != eff_norm_mode_ ||
+            sl->eff_adaptive_tau_ != eff_adaptive_tau_ || sl->eff_global_alpha_ != eff_global_alpha_ ||
+            sl->use_ex_router_ != use_ex_router_) return false;
 #if defined(STRATA_HAVE_Q4S)
         if (sl->native_experts_ || sl->q4s_experts_) return false;
 #else
@@ -3038,7 +3131,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
     if (!decode_ready(err)) return false;
     const ModelGeometry& g = *g_;
     const SessionState& ss = *ss_;
-    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
+    const int64_t N = g.n_embd, HC = g.hc, K = eff_k_ > 0 ? (int64_t) eff_k_ : ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     int wt_q_proj, wt_o_proj;
@@ -3151,7 +3244,11 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 return false;
             }
         }
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
+        if (use_ex_router_) {
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+            native_router_topk_logits_ex(logits_, ids_, w_, (int) g.n_expert, (int) K, T,
+                                         static_cast<MoeNormMode>(eff_norm_mode_), eff_adaptive_tau_, eff_global_alpha_, cs);
+        } else if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         }
@@ -3170,10 +3267,27 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
-                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        const unsigned long long* gp = grp_ptr_;
+        const int32_t* gs_arr = grp_start_;
+        const int32_t* gn = grp_counts_;
+        const int32_t* edst = hit_dst_;
+        const int32_t* etok = hit_slot_;
+        if (use_ex_router_) {
+            resident_hits_plan(ids_, (int) (T * K), (int) K, res_ident_, (int) g.n_expert, experts_, nullptr,
+                               (long long) strata::kernels::cpu::BLOB, mtp_plan_, (long long) mtp_plan_capx_, cs);
+            const int64_t capx = mtp_plan_capx_;
+            const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            gn = mtp_plan_;
+            gs_arr = mtp_plan_ + 4;
+            edst = gs_arr + capx + 1;
+            etok = edst + capx;
+            gp = (const unsigned long long*) (mtp_plan_ + ptr_off);
+        } else {
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        }
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+        moe_grouped_s2(gp, gs_arr, gn, edst, etok, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                        hit_xs_, hit_scratch_, parts_, cs);
         if (use_branch) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {

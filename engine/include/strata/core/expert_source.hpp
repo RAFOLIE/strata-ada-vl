@@ -543,6 +543,8 @@ struct ExpertDispatch {
     /// Counters, for the driver to report rather than for control flow.
     int64_t layers = 0;
     int64_t experts = 0;
+    int64_t route_active_experts = 0; ///< monotonic active expert dispatches (never reset per window)
+    int64_t route_tokens = 0;    ///< cumulative (layer, token) dispatches (active_k_mean = route_active_experts / route_tokens)
     int64_t missing = 0;
 
     // ================================ R4: THE VRAM TIER, MEASURED BEFORE IT IS USED ================================
