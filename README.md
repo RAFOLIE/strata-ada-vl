@@ -1,10 +1,10 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v9 / `0.1.78-rtx4090-ada-v9`, Engine dev `v11` `8900537b7`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **runtime MoE `Top-K 8->16 + token_alpha` adaptive routing**, **opt-in 1M fixed-VRAM GPU-Native SGF (`--kv-mode sgf`) + Coding-Aware Orbital Memory**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
+> **Pure C++/CUDA Engine Repository** (v9 / `0.1.78-rtx4090-ada-v9`, Engine dev `v11` `8900537b7`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **runtime MoE `Top-K 8->16 + token_alpha` adaptive routing**, **opt-in experimental/WIP 1M fixed-VRAM GPU-Native SGF (`--kv-mode sgf`, unfinished — requires companion SGF tooling)**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
 
 ---
 
-## What's New in v9 (`v0.1.78-rtx4090-ada-v9` · Engine `v11` `8900537b7` · Adaptive Top-K 16 `token_alpha` & 1M GPU-Native SGF Edition)
+## What's New in v9 (`v0.1.78-rtx4090-ada-v9` · Engine `v11` `8900537b7` · Adaptive Top-K 16 `token_alpha` & Experimental 1M SGF WIP)
 
 `v9` (`8900537b7`, 33 pure `engine/` files over `v8 a13774f26`, `+9,423 / -320` lines) preserves **100% 0-ULP default compatibility** on `--kv-mode elastic --expert-topk 8 --moe-norm-mode stock` (`7/7` `248,320` FP32 logits `0` bit diffs / `KL=0`, `5,861` boot expert slots, **0 slot loss**) while introducing two runtime-selectable architectural leaps designed to synergize on a 24 GiB RTX 4090:
 
@@ -14,14 +14,21 @@
    - **24-Task Verifiable Reasoning/Coding Suite (Python/C++20/Rust/SQLite execution + Math/FSM/JSON verifiers, BF16 PLE):**
      - Adaptive Pareto knee **`--expert-topk 16 --moe-norm-mode token_alpha --moe-adaptive-topk 0.08`** (`active_k = 12.17`) beats `v8 (k=8)` on every end-to-end axis: **`11/24 -> 13/24 (+8.34 pp)` accuracy**, **`-18.85%` mean thinking tokens (`-32.4%` both-pass)**, **`84.04% -> 85.16%` MTP acceptance**, **`270.51s -> 250.24s (-7.49%)` total wall time**, and **`24.59s -> 19.25s (-21.72%)` seconds per solved hard task**!
 
-2. **Wave 2 — Clean-Room 1M Fixed-VRAM GPU-Native SGF (`--kv-mode sgf`) + Coding-Aware Orbital Memory & KV Rehydration:**
+2. **Wave 2 — [Experimental / Unfinished WIP] Clean-Room 1M Fixed-VRAM GPU-Native SGF (`--kv-mode sgf`) + Coding-Aware Orbital Memory & KV Rehydration:**
    - Replaces 10-layer QSA 1M `idx_pooled` VMM, 1M YaRN RoPE tables, and Host INT8 KV PCIe streaming with a compact GPU-resident pre-RoPE Semantic Gravity Field (`wide 8,448` slots = `93.44 MiB` INT8; `compact 5,888` slots = `65.72 MiB` INT8; **`0.0 MiB` Host KV PCIe**).
    - **36 native `sm_89` SGF CUDA kernels (`0 B LOCAL / 0 B STACK`)**: FP16 Tensor Core `mma.sync.aligned.m16n8k16` SGF Prefill (`pf_512 = 1.414 ms`), 128-CTA `__dp4a` 4-bridge SMEM Absorb (`0.365–0.452 ms`), graph-capturable `NT=1..4` zero-inner-atomic Decode (`dec_T1 = 0.033 ms`, `dec_T4 = 0.067 ms`), balanced `[recalled]` `log_bias` (`STRATA_SGF_RECALL_BIAS_SCALE`), and automatic `640 MiB` Windows WDDM VRAM reserve eliminating WDDM paging.
    - **Pure host C++20 Coding-Aware Orbital Memory (`sgf_orbital.hpp/.cpp`)**: structural coding anchors, query-scoped update-overwrite chains, 1–2 hop symbol/variable expansion, and per-span GDN-clean KV Rehydration (`10.26–15.30 MiB` RAM at `1M` tokens, `0.022 ms` mean recall, `9/9` whitebox tests PASS).
 
+> [!WARNING]
+> **SGF (`--kv-mode sgf`) is currently an unfinished experimental preview (Work in Progress).**
+> Standalone engine-side SGF is **not ready for production tool-calling agents or IDE workflows** without companion SGF-aware tooling and dynamic prompt/schema anchor protection:
+> - **Lossy compression of large system prompts & tool schemas:** SGF currently keeps only a fixed `anchor_cap = 1,024` prefix tokens and a recent `4,096`-token window lossless, compressing middle tokens into gist buckets. Agent harnesses with large system prompts or tool schemas (`>4K–65K+` tokens) will have tool definitions compressed, causing the model to lose track of declared tool names or emit undeclared/malformed `<tool_call>` blocks.
+> - **Multi-turn KV prefix cache disabled:** Regular prefix-cache checkpointing is currently disabled under `--kv-mode sgf`, so interleaved or multi-agent turns trigger full prompt re-prefill (`reused=0`).
+> - **Production recommendation:** Keep `--kv-mode elastic` (`k=8` default `0-ULP`, or adaptive `Top-K 16` with `token_alpha` + `tau=0.08`) for all daily coding, IDE, and multi-agent workloads. Treat `--kv-mode sgf` strictly as an opt-in research/benchmark preview until companion SGF tooling and dynamic anchor protection are complete.
+
 ### Verified v9 (`v11 8900537b7`) `16K -> 1.01M` & Hard Reasoning Gains (vs `v8 / Elastic`)
 
-| Metric (RTX 4090 `sm_89`, Lossless `UD-Q8_K_XL` + BF16 PLE, `1M` Logical Context) | Elastic `k=8` | **SGF `wide` `k=8`** | Elastic `k=16 (tau=0.08)` | **SGF `wide` × `k=16 (tau=0.08)`** |
+| Metric (RTX 4090 `sm_89`, Lossless `UD-Q8_K_XL` + BF16 PLE, `1M` Logical Context) | Elastic `k=8` | **SGF `wide` `k=8` (WIP)** | Elastic `k=16 (tau=0.08)` | **SGF `wide` × `k=16 (tau=0.08)` (WIP)** |
 |---|---:|---:|---:|---:|
 | **Resident Q8 Expert Slots (`16K -> 1.01M`)** | `5,818 -> 5,293` | **`5,834` constant (`+541`)** | `5,818 -> 5,293` | **`5,821` constant (`+528`)** |
 | **Host KV PCIe Traffic / Free RAM @ `1.01M`** | `2,255.8 MiB` / `4.61 GiB` | **`0.0 MiB` / `20.73 GiB` (`+15.9 GiB`)** | `1,304.0 MiB` / `4.25 GiB` | **`0.0 MiB` / `20.58 GiB` (`+15.9 GiB`)** |
@@ -33,9 +40,9 @@
 | **Binary Size (`sm_89-real`)** | 47.29 MiB (`49,589,248 B`) | **48.11 MiB (`50,449,408 B`)** | — | **~5x smaller than stock** |
 
 > **Recommended Mode Selection:**
-> - **Default Exact 1M (`--kv-mode elastic`, 0-ULP):** Best for strict exact needle retrieval (`95.5%` RULER `128K–1M`, `6/6` coding refactor).
-> - **Smart Reasoning & Coding (`--kv-mode elastic --expert-topk 16 --moe-norm-mode token_alpha --moe-adaptive-topk 0.08 --expert-profile data/expert-profile-40x256-k16.bin`):** Higher accuracy (`+8.34 pp`), `-18.9%` thinking tokens, `-21.7%` seconds per solved hard task.
-> - **Ultra-Long `256K–1M` Fast / Low-RAM (`--kv-mode sgf --sgf-preset wide --sgf-orbital on` [+ optional Top-K 16 adapt `0.08` & `STRATA_SGF_RECALL_BIAS_SCALE=0.5` for multi-file refactors]):** Constant `5,821–5,834` Q8 expert slots to `1.01M`, `0 MiB` Host KV PCIe, `+15.9 GiB` free RAM, `7.0K–7.6K tok/s` 1M prefill, and `154–197 tok/s` 1M decode.
+> - **Default Exact 1M (`--kv-mode elastic`, 0-ULP) — Production Recommended:** Lossless exact KV + full multi-turn prefix cache reuse; best for strict exact needle retrieval (`95.5%` RULER `128K–1M`, `6/6` coding refactor) and reliable tool-calling agents.
+> - **Smart Reasoning & Coding (`--kv-mode elastic --expert-topk 16 --moe-norm-mode token_alpha --moe-adaptive-topk 0.08 --expert-profile data/expert-profile-40x256-k16.bin`) — Production Recommended for AI Coding / Agents:** Lossless exact KV with higher accuracy (`+8.34 pp`), `-18.9%` thinking tokens, and `-21.7%` seconds per solved hard task.
+> - **Experimental / Unfinished Preview — GPU-Native SGF (`--kv-mode sgf --sgf-preset wide --sgf-orbital on` [+ optional Top-K 16 adapt `0.08` & `STRATA_SGF_RECALL_BIAS_SCALE=0.5`]) — Benchmark Preview Only (Not Recommended for Tool-Calling Agents):** Constant `5,821–5,834` Q8 expert slots to `1.01M`, `0 MiB` Host KV PCIe, `+15.9 GiB` free RAM, `7.0K–7.6K tok/s` 1M prefill, and `154–197 tok/s` 1M decode — **currently incomplete** (fixed `1,024`-token anchor compresses large tool schemas, prefix cache disabled, requires companion SGF tooling before general agent use).
 
 ---
 
@@ -341,13 +348,14 @@ All RTX 4090 optimizations activate automatically on `sm_89` 24 GiB GPUs with **
 ## Quick Start (Windows + Strata Desktop)
 
 ### Option 1: Prebuilt Release (Fastest)
-1. Download `strata-ada-vl-RTX4090-sm89-CUDA13.4-v7.zip` from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
+1. Download `strata-ada-vl-RTX4090-sm89-CUDA13.4-v9.zip` from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
 2. Run the non-destructive installer in PowerShell:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install_4090.ps1
    ```
    Installs into `%LOCALAPPDATA%\Strata\custom\q4_lite-4090\` (leaving official signed Strata components untouched and backing up your config automatically).
-3. In Strata Desktop, click **Unload** (if loaded) and reload Qwen4-35B-A3B. Works seamlessly with both **DFlash2** and **MTP** drafting.
+3. In Strata Desktop, click **Unload** (if loaded) and reload Qwen4-35B-A3B. Works seamlessly with both **MTP** (recommended) and **DFlash2** drafting.
+   > **Note on KV mode:** Keep `--kv-mode elastic` (default `k=8`, or adaptive `Top-K 16` with `token_alpha` + `tau=0.08`) for daily and agentic coding use. Do **not** enable `--kv-mode sgf` for tool-calling agent harnesses yet — SGF is an unfinished experimental preview that still requires companion SGF tooling and dynamic tool-schema anchor protection.
 
 ### Option 2: Build from Source (MSVC 2022 + Ninja + CUDA 13.x)
 ```bat
@@ -364,9 +372,9 @@ powershell -ExecutionPolicy Bypass -File scripts\rollback_4090.ps1
 
 ## Repository Structure
 - `engine/` - Standalone C++/CUDA engine source (`q4_lite` geometry)
-- `data/draft_vocab.bin` - 106,299-token EN + Chinese + CJK + Code MTP draft vocabulary
+- `data/` - `draft_vocab.bin` (106,299-token EN + CJK + Code MTP draft vocabulary), `expert-profile-40x256-coding.bin` (coding `k=8` routing profile), `expert-profile-40x256-k16.bin` (adaptive `k=16` routing profile)
 - `scripts/` - `build_4090.bat`, `install_4090.ps1`, `rollback_4090.ps1`, `bench_dual_4090.py`, `bench_det_ab.py`, `bench_needle_32k.py`, `bench_official_sampling.py`
-- `docs/` - Roofline analysis ([THEORY.md](docs/THEORY.md)) and decision trails: [v1](docs/decision.tsv), [v2](docs/decisions_v2.tsv), [v3](docs/decisions_v3.tsv), [v4](docs/decisions_v4.tsv), [v5](docs/decisions_v5.tsv), [v6](docs/decisions_v6.tsv), [v6.1](docs/decisions_v6_1.tsv), [v7](docs/decisions_v7.tsv), [v8](docs/decisions_v8.tsv), [v9](docs/decisions_v9.tsv)
+- `docs/` - Roofline analysis ([THEORY.md](docs/THEORY.md)) and decision trails: [v1](docs/decision.tsv), [v2](docs/decisions_v2.tsv), [v3](docs/decisions_v3.tsv), [v4](docs/decisions_v4.tsv), [v5](docs/decisions_v5.tsv), [v6](docs/decisions_v6.tsv), [v6.1](docs/decisions_v6_1.tsv), [v7](docs/decisions_v7.tsv), [v8](docs/decisions_v8.tsv), [v9](docs/decisions_v9.tsv), [v10](docs/decisions_v10.tsv), [v11](docs/decisions_v11.tsv)
 
 ## License
 Based on [Niko1221/Strata](https://github.com/Niko1221/Strata). See [LICENSE](LICENSE) and [notices/](notices/) for license and third-party attribution details.
