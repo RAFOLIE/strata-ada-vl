@@ -1,4 +1,5 @@
 #include "strata/core/sgf_orbital.hpp"
+#include "strata/core/sgfq_index.hpp"
 
 #include <algorithm>
 #include <array>
@@ -299,6 +300,20 @@ bool is_code_keyword(std::string_view lw) noexcept {
     return kKw.find(lw) != kKw.end();
 }
 
+bool is_query_format_stopword(std::string_view lw) noexcept {
+    static const std::unordered_set<std::string_view> kFmt = {
+        "json", "yaml", "yml", "xml", "csv", "markdown", "object", "objects",
+        "key", "keys", "only", "all", "return", "extract", "format", "archive",
+        "output", "reply", "provide", "find", "list", "entire", "across",
+        "entry", "entries", "following", "separated", "commas", "comma",
+        "exact", "directly", "compute", "sequentially", "order", "step",
+        "section", "document", "text", "string", "integer", "integers",
+        "number", "numbers", "line", "lines", "single", "final", "each",
+        "copies", "copy", "current", "right", "hand", "side", "after",
+    };
+    return kFmt.find(lw) != kFmt.end();
+}
+
 bool is_known_code_ext(std::string_view ext) noexcept {
     static const std::unordered_set<std::string_view> kExt = {
         "cpp", "cc", "cxx", "c", "hpp", "hh", "hxx", "h", "cu", "cuh", "hip",
@@ -482,12 +497,46 @@ bool has_update_verb(std::string_view line) noexcept {
 }
 
 bool is_history_or_diff_query(std::string_view q) noexcept {
-    static constexpr std::string_view kEn[] = {
-        "history", "previous", "previously", "earlier", "before", "old ", "old_",
-        "original", "diff", "changelog", "changed from", "used to", "former", "prior",
+    static constexpr std::string_view kEnUnconditional[] = {
+        "history", "diff", "changelog", "changed from", "used to",
     };
-    for (auto cue : kEn) {
+    for (auto cue : kEnUnconditional) {
         if (contains_ci(q, cue)) return true;
+    }
+    // Temporal/legacy cues that can appear in negated exclusions like
+    // "do NOT use the old superseded parameter names or old dataclass field names".
+    // Only treat as a history query when an occurrence is NOT preceded by a negation
+    // in the same sentence/clause (up to 64 bytes back).
+    static constexpr std::string_view kEnNegatable[] = {
+        "previous", "previously", "earlier", "before", "old ", "old_",
+        "original", "former", "prior",
+    };
+    static constexpr std::string_view kNegCues[] = {
+        "not ", "n't ", "never ", "avoid ", "without ", "instead of ", "rather than ", "no longer ",
+    };
+    const std::string lq = to_lower_copy(q);
+    for (auto cue : kEnNegatable) {
+        size_t pos = 0;
+        while ((pos = lq.find(cue, pos)) != std::string::npos) {
+            size_t clause_start = (pos > 64) ? (pos - 64) : 0;
+            for (size_t k = pos; k > clause_start; --k) {
+                const char ch = lq[k - 1];
+                if (ch == '.' || ch == '!' || ch == '?' || ch == ';' || ch == '\n') {
+                    clause_start = k;
+                    break;
+                }
+            }
+            const std::string_view prefix(lq.data() + clause_start, pos - clause_start);
+            bool negated = false;
+            for (auto nc : kNegCues) {
+                if (prefix.find(nc) != std::string_view::npos) {
+                    negated = true;
+                    break;
+                }
+            }
+            if (!negated) return true;
+            pos += cue.size();
+        }
     }
     static constexpr std::string_view kZh[] = {
         "\xE5\x8E\x86\xE5\x8F\xB2",  // 历史
@@ -784,6 +833,11 @@ ExtractedFeatures extract_features(std::string_view text,
             const bool is_symbol = has_under || has_dash || is_camel || is_all_caps || is_alnum_code || has_dot || has_slash;
 
             std::string lw = to_lower_copy(tok);
+            if (is_query && is_query_format_stopword(lw)) {
+                // Prevent generic output-format instructions ("Return ONLY a JSON object with keys...")
+                // from hijacking lexical retrieval with C++ parser / boilerplate matches.
+                continue;
+            }
             if (is_symbol) {
                 ++rare_sym_count;
                 add_term_count(term_acc, hash_term(TermKind::Symbol, lw), TermKind::Symbol);
@@ -1102,7 +1156,7 @@ ExtractedFeatures extract_features(std::string_view text,
                 }
             }
 
-            // 5) Function call sites `callee(` -> CodeSymbol graph references (cross-file caller -> callee!)
+            // 5) Function call sites `callee(` & typed signature references (`-> TypeName`, `: TypeName`) -> CodeSymbol graph references
             for (size_t k = 0; k < stmt.size(); ++k) {
                 if (stmt[k] == '(' && k > 0) {
                     size_t end_id = k;
@@ -1116,6 +1170,27 @@ ExtractedFeatures extract_features(std::string_view text,
                             const uint64_t eh = hash_entity(EntityKind::CodeSymbol, lw);
                             if (def_seen.find(eh) == def_seen.end()) {
                                 add_ref(EntityKind::CodeSymbol, callee);
+                            }
+                        }
+                    }
+                } else if ((k > 0 && stmt[k - 1] == '-' && stmt[k] == '>') || stmt[k] == ':') {
+                    size_t ts = k + 1;
+                    while (ts < stmt.size() && (stmt[ts] == ' ' || stmt[ts] == '[' || stmt[ts] == '*')) ++ts;
+                    if (ts < stmt.size() && stmt[ts] >= 'A' && stmt[ts] <= 'Z') {
+                        size_t te = ts;
+                        bool has_lower = false;
+                        while (te < stmt.size() && is_ident_char(static_cast<unsigned char>(stmt[te]))) {
+                            if (stmt[te] >= 'a' && stmt[te] <= 'z') has_lower = true;
+                            ++te;
+                        }
+                        if (has_lower && te - ts >= 3) {
+                            std::string_view tname = stmt.substr(ts, te - ts);
+                            std::string lw = to_lower_copy(tname);
+                            if (!is_code_keyword(lw)) {
+                                const uint64_t eh = hash_entity(EntityKind::CodeSymbol, lw);
+                                if (def_seen.find(eh) == def_seen.end()) {
+                                    add_ref(EntityKind::CodeSymbol, tname);
+                                }
                             }
                         }
                     }
@@ -1445,8 +1520,35 @@ struct SgfOrbitalMemory::Impl {
     bool worker_stop_ = false;
     std::thread worker_;
 
+    // T07 SGFq: 2 representative QSA layers ({3, 7}) x 2 KV heads = 4 head-aligned indices.
+    struct SgfqPendingBlock {
+        int64_t pos0 = 0;
+        int32_t count = 0;
+        std::array<float, kSgfqKeyDim> k_min{};
+        std::array<float, kSgfqKeyDim> k_max{};
+        std::array<float, kSgfqKeyDim> k_sum{};
+    };
+    std::array<std::unique_ptr<SgfqKeyIndex>, kSgfqNumIndices> sgfq_idx_{};
+    std::array<SgfqPendingBlock, kSgfqNumIndices> sgfq_pend_{};
+    uint64_t sgfq_next_block_id_ = 1;
+
+    void init_sgfq_indices_locked() {
+        SgfqConfig sc{};
+        sc.enabled = cfg_.sgfq_enabled;
+        sc.key_budget_bytes = std::max<size_t>(64ULL << 10, cfg_.sgfq_budget_bytes / kSgfqNumIndices);
+        sc.block_tokens = std::clamp(cfg_.sgfq_block_tokens, 16, 256);
+        sc.lexical_bypass_score = cfg_.sgfq_lexical_bypass_score;
+        sc.max_semantic_candidates = std::clamp(cfg_.sgfq_max_candidates, 1, 32);
+        for (size_t i = 0; i < kSgfqNumIndices; ++i) {
+            sgfq_idx_[i] = std::make_unique<SgfqKeyIndex>(sc);
+            sgfq_pend_[i] = SgfqPendingBlock{};
+        }
+        sgfq_next_block_id_ = 1;
+    }
+
     explicit Impl(const OrbitalConfig& cfg) : cfg_(cfg) {
         sanitize_config();
+        init_sgfq_indices_locked();
     }
 
     ~Impl() {
@@ -1564,6 +1666,11 @@ struct SgfOrbitalMemory::Impl {
         tail_tokens_.clear();
         tail_end_pos_ = 0;
         ingested_tokens_ = 0;
+        for (size_t i = 0; i < kSgfqNumIndices; ++i) {
+            if (sgfq_idx_[i]) sgfq_idx_[i]->reset();
+            sgfq_pend_[i] = SgfqPendingBlock{};
+        }
+        sgfq_next_block_id_ = 1;
         active_file_basename_.clear();
         next_record_id_ = 1;
         records_total_ = 0;
@@ -1765,6 +1872,12 @@ struct SgfOrbitalMemory::Impl {
         }
         if (any_removed) {
             compact_inverted_index_locked();
+        }
+        for (size_t i = 0; i < kSgfqNumIndices; ++i) {
+            if (sgfq_idx_[i]) sgfq_idx_[i]->truncate_to(pos);
+            if (sgfq_pend_[i].count > 0 && sgfq_pend_[i].pos0 + sgfq_pend_[i].count > pos) {
+                sgfq_pend_[i] = SgfqPendingBlock{};
+            }
         }
         if (ingested_tokens_ > pos) ingested_tokens_ = pos;
         if (tail_end_pos_ > pos) {
@@ -2398,11 +2511,15 @@ struct SgfOrbitalMemory::Impl {
                 const uint16_t extra = std::min<uint16_t>(static_cast<uint16_t>(slot_match_cnt_[s] - 1), 6u);
                 sc *= (1.0f + 0.35f * static_cast<float>(extra));
             }
-            // Distinguishing rare-key specificity multiplier (>= 2.5x separation over template-only distractors)
+            // Distinguishing rare-key specificity multiplier:
+            // - For multi-value / var-tracking (`all_values_q`), apply 4.8x so rare cluster/var identifiers
+            //   decisively eliminate template-only C++ noise spans.
+            // - For coding / multi-chunk file queries (`!all_values_q`), keep 2.5x so sibling chunks in the
+            //   same file (e.g. top-of-file constants + bottom-of-file function) are preserved together.
             if (slot_spec_tier_[s] >= 2) {
-                sc *= 2.5f;
+                sc *= all_values_q ? 4.8f : 2.5f;
             } else if (slot_spec_tier_[s] == 1) {
-                sc *= 1.35f;
+                sc *= all_values_q ? 1.7f : 1.35f;
             }
             // Gentle salience & recency tie-break
             sc += 0.12f * std::min(r.salience, 10.0f);
@@ -2413,6 +2530,25 @@ struct SgfOrbitalMemory::Impl {
 
             if (sup && !history_q) {
                 ++plan.skipped_superseded;
+                // Only mask an older anchor record when superseded by a strictly later conversation turn
+                // (never mask same-turn repo definitions during initial single-turn queries).
+                if (!all_values_q && r.orig_end_pos > q.anchor_end_pos) {
+                    bool cross_turn_sup = false;
+                    for (const auto& ed : r.defined_entities) {
+                        if (!ed.is_overwrite) continue;
+                        if (q_ent_set.find(ed.key_hash) == q_ent_set.end()) continue;
+                        auto lat = entity_latest_active_.find(ed.key_hash);
+                        if (lat == entity_latest_active_.end() || lat->second == r.id) continue;
+                        auto lsit = id_to_slot_.find(lat->second);
+                        if (lsit != id_to_slot_.end() && records_[lsit->second].turn_id > r.turn_id) {
+                            cross_turn_sup = true;
+                            break;
+                        }
+                    }
+                    if (cross_turn_sup) {
+                        plan.superseded_anchor_ranges.emplace_back(r.orig_pos, r.orig_end_pos);
+                    }
+                }
                 continue;
             }
             if (sup && history_q) {
@@ -2479,7 +2615,13 @@ struct SgfOrbitalMemory::Impl {
         // ---- 1-2 Hop Entity / Variable / File Graph Expansion ----
         // Note: We seed from top direct candidates INCLUDING in-window hits (e.g. if `C = B` is in [window],
         // we still traverse hop 1 -> `B = A` and hop 2 -> `A = 10` outside [window]!).
-        if (cfg_.max_hops > 0 && !direct_cands.empty()) {
+        // Skip noisy graph expansion when `all_values_q` already has >= 3 tier-2 direct hits
+        // (e.g. multi_value 3-mirror or var_track 4-step chains already completely matched directly).
+        size_t tier2_direct_cnt = 0;
+        for (const auto& dc : direct_cands) {
+            if (!dc.in_anchor_or_window && slot_spec_tier_[dc.slot] >= 2) ++tier2_direct_cnt;
+        }
+        if (cfg_.max_hops > 0 && !direct_cands.empty() && !(all_values_q && tier2_direct_cnt >= 3)) {
             const float top_score = direct_cands.front().score;
             std::vector<Cand> frontier;
             const size_t seed_lim = std::min<size_t>(direct_cands.size(), 6);
@@ -2700,6 +2842,92 @@ struct SgfOrbitalMemory::Impl {
 
         plan.total_record_tokens = used_rec_toks;
         plan.total_prefix_tokens = used_pre_toks;
+
+        // Collect older cross-turn superseded CodeSymbol definitions associated with active selected spans or
+        // top active in-window seeds (and their 1-hop referenced CodeSymbols), so stale pre-refactor copies
+        // resident in GPU [anchor] ([sink_cap, n_anchor)) are cleanly masked without touching Turn-1 repos.
+        if (!history_q && !all_values_q) {
+            auto collect_older_versions = [&](uint64_t key_hash) {
+                auto lat = entity_latest_active_.find(key_hash);
+                if (lat == entity_latest_active_.end()) return;
+                const uint64_t latest_id = lat->second;
+                auto lsit = id_to_slot_.find(latest_id);
+                if (lsit == id_to_slot_.end()) return;
+                const int32_t latest_turn = records_[lsit->second].turn_id;
+                auto vit = entity_versions_.find(key_hash);
+                if (vit == entity_versions_.end() || vit->second.size() < 2) return;
+                for (uint64_t rid : vit->second) {
+                    if (rid == latest_id) continue;
+                    auto sit = id_to_slot_.find(rid);
+                    if (sit == id_to_slot_.end()) continue;
+                    const Record& old_r = records_[sit->second];
+                    if (old_r.alive && old_r.turn_id < latest_turn && old_r.orig_end_pos > q.anchor_end_pos) {
+                        plan.superseded_anchor_ranges.emplace_back(old_r.orig_pos, old_r.orig_end_pos);
+                    }
+                }
+            };
+            auto collect_for_record = [&](const Record& rec) {
+                for (const auto& ed : rec.defined_entities) {
+                    if (ed.kind == EntityKind::CodeSymbol && ed.is_overwrite) {
+                        collect_older_versions(ed.key_hash);
+                    }
+                }
+                for (const auto& ref : rec.referenced_entities) {
+                    if (ref.kind == EntityKind::CodeSymbol) {
+                        collect_older_versions(ref.key_hash);
+                    }
+                }
+            };
+            for (const auto& sp : plan.spans) {
+                auto sit = id_to_slot_.find(sp.record_id);
+                if (sit != id_to_slot_.end()) collect_for_record(records_[sit->second]);
+            }
+            if (!direct_cands.empty()) {
+                const float seed_min = direct_cands.front().score * 0.45f;
+                const size_t lim = std::min<size_t>(direct_cands.size(), 6);
+                for (size_t i = 0; i < lim; ++i) {
+                    if (direct_cands[i].score >= seed_min && !direct_cands[i].is_superseded) {
+                        collect_for_record(records_[direct_cands[i].slot]);
+                    }
+                }
+            }
+            if (!plan.superseded_anchor_ranges.empty()) {
+                auto& rngs = plan.superseded_anchor_ranges;
+                std::sort(rngs.begin(), rngs.end());
+                std::vector<std::pair<int64_t, int64_t>> merged;
+                merged.reserve(rngs.size());
+                for (const auto& iv : rngs) {
+                    if (iv.second <= iv.first) continue;
+                    if (!merged.empty() && iv.first <= merged.back().second + 32) {
+                        merged.back().second = std::max(merged.back().second, iv.second);
+                    } else {
+                        merged.push_back(iv);
+                    }
+                }
+                rngs = std::move(merged);
+            }
+        }
+        if (!plan.spans.empty()) {
+            float top_direct = 0.0f;
+            float sum_scores = 0.0f;
+            int direct_cnt = 0;
+            for (const auto& sp : plan.spans) {
+                sum_scores += sp.score;
+                if (sp.hop_depth == 0) {
+                    ++direct_cnt;
+                    if (sp.score > top_direct) top_direct = sp.score;
+                }
+            }
+            const float avg_score = sum_scores / static_cast<float>(plan.spans.size());
+            plan.top_direct_score = top_direct;
+            // True 4-region density log-bias + anti-refusal max cap are computed directly on device
+            // in compute_recalled_log_bias() using actual n_anchor + comp + n_window and n_recalled.
+            // recommended_bias_scale carries only retrieval confidence in [0.75, 1.00].
+            plan.recommended_bias_scale = (top_direct > 0.0f && avg_score > 0.0f) ? 1.00f : 0.75f;
+        } else {
+            plan.top_direct_score = 0.0f;
+            plan.recommended_bias_scale = 0.75f;
+        }
         plan.recall_ms = std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
 
         last_recall_ms_ = plan.recall_ms;
@@ -2861,6 +3089,50 @@ void SgfOrbitalMemory::truncate_to(int64_t pos) {
     impl_->truncate_to_locked(pos);
 }
 
+std::unique_ptr<SgfOrbitalMemory> SgfOrbitalMemory::clone_state() const {
+    impl_->flush_ingest();
+    std::lock_guard<std::mutex> lk(impl_->mu_);
+    auto out = std::make_unique<SgfOrbitalMemory>(impl_->cfg_);
+    auto& d = *out->impl_;
+    d.decoder_ = impl_->decoder_;
+    d.vocab_ = impl_->vocab_;
+    d.im_start_id_ = impl_->im_start_id_;
+    d.im_end_id_ = impl_->im_end_id_;
+    d.eos_id_ = impl_->eos_id_;
+    d.records_ = impl_->records_;
+    d.free_slots_ = impl_->free_slots_;
+    d.id_to_slot_ = impl_->id_to_slot_;
+    d.inv_index_ = impl_->inv_index_;
+    d.entity_versions_ = impl_->entity_versions_;
+    d.entity_latest_active_ = impl_->entity_latest_active_;
+    d.evict_heap_ = impl_->evict_heap_;
+    d.tail_tokens_ = impl_->tail_tokens_;
+    d.tail_end_pos_ = impl_->tail_end_pos_;
+    d.ingested_tokens_ = impl_->ingested_tokens_;
+    d.active_file_basename_ = impl_->active_file_basename_;
+    d.next_record_id_ = impl_->next_record_id_;
+    d.records_total_ = impl_->records_total_;
+    d.records_stored_ = impl_->records_stored_;
+    d.records_active_ = impl_->records_active_;
+    d.superseded_count_ = impl_->superseded_count_;
+    d.evicted_count_ = impl_->evicted_count_;
+    d.total_doc_terms_ = impl_->total_doc_terms_;
+    d.record_bytes_ = impl_->record_bytes_;
+    d.posting_entries_total_ = impl_->posting_entries_total_;
+    d.dead_postings_ = impl_->dead_postings_;
+    d.entity_version_entries_ = impl_->entity_version_entries_;
+    d.last_ingest_ms_ = impl_->last_ingest_ms_;
+    d.last_recall_ms_ = impl_->last_recall_ms_;
+    d.last_recalled_tokens_ = impl_->last_recalled_tokens_;
+    d.last_recalled_spans_ = impl_->last_recalled_spans_;
+    for (size_t i = 0; i < kSgfqNumIndices; ++i) {
+        d.sgfq_idx_[i] = impl_->sgfq_idx_[i] ? impl_->sgfq_idx_[i]->clone_state() : nullptr;
+        d.sgfq_pend_[i] = impl_->sgfq_pend_[i];
+    }
+    d.sgfq_next_block_id_ = impl_->sgfq_next_block_id_;
+    return out;
+}
+
 int64_t SgfOrbitalMemory::ingested_tokens() const noexcept {
     impl_->flush_ingest();
     std::lock_guard<std::mutex> lk(impl_->mu_);
@@ -2945,6 +3217,266 @@ std::vector<int32_t> SgfOrbitalMemory::extract_query_tokens(const int32_t* promp
     impl_->flush_ingest();
     std::lock_guard<std::mutex> lk(impl_->mu_);
     return impl_->extract_query_tokens_locked(prompt_tokens, prompt_len, max_query_tokens);
+}
+
+void SgfOrbitalMemory::ingest_sgfq_keys(int layer_slot, int64_t pos0, size_t n_tokens, const float* k_nx2x256) {
+    if (!k_nx2x256 || n_tokens == 0 || layer_slot < 0 || layer_slot >= static_cast<int>(kSgfqNumLayers)) return;
+    std::lock_guard<std::mutex> lk(impl_->mu_);
+    if (!impl_->cfg_.sgfq_enabled) return;
+    const int32_t blk_len = std::clamp(impl_->cfg_.sgfq_block_tokens, 16, 256);
+    for (int h = 0; h < static_cast<int>(kSgfqNumHeads); ++h) {
+        const size_t idx_i = static_cast<size_t>(layer_slot * static_cast<int>(kSgfqNumHeads) + h);
+        auto& idx = impl_->sgfq_idx_[idx_i];
+        if (!idx) continue;
+        auto& pend = impl_->sgfq_pend_[idx_i];
+        // Reset partial block on non-contiguous jump (e.g. rollback)
+        if (pend.count > 0 && pend.pos0 + pend.count != pos0) {
+            pend = Impl::SgfqPendingBlock{};
+        }
+        for (size_t t = 0; t < n_tokens; ++t) {
+            const float* kv = k_nx2x256 + (t * kSgfqNumHeads + static_cast<size_t>(h)) * kSgfqKeyDim;
+            if (pend.count == 0) {
+                pend.pos0 = pos0 + static_cast<int64_t>(t);
+                for (size_t d = 0; d < kSgfqKeyDim; ++d) {
+                    const float v = kv[d];
+                    pend.k_min[d] = v;
+                    pend.k_max[d] = v;
+                    pend.k_sum[d] = v;
+                }
+                pend.count = 1;
+            } else {
+                for (size_t d = 0; d < kSgfqKeyDim; ++d) {
+                    const float v = kv[d];
+                    if (v < pend.k_min[d]) pend.k_min[d] = v;
+                    if (v > pend.k_max[d]) pend.k_max[d] = v;
+                    pend.k_sum[d] += v;
+                }
+                ++pend.count;
+            }
+            if (pend.count >= blk_len) {
+                float k_mean[kSgfqKeyDim];
+                const float inv_c = 1.0f / static_cast<float>(pend.count);
+                for (size_t d = 0; d < kSgfqKeyDim; ++d) k_mean[d] = pend.k_sum[d] * inv_c;
+                const uint64_t bid = impl_->sgfq_next_block_id_++;
+                idx->ingest_block(bid, pend.pos0, pend.pos0 + pend.count,
+                                  pend.k_min.data(), pend.k_max.data(), k_mean, 0.5f);
+                pend = Impl::SgfqPendingBlock{};
+            }
+        }
+    }
+}
+
+bool SgfOrbitalMemory::should_run_sgfq(const RehydrationPlan& plan, int32_t max_recalled_tokens) const noexcept {
+    if (!impl_->cfg_.sgfq_enabled || max_recalled_tokens <= 0) return false;
+    if (plan.spans.empty()) return true;
+    const float bypass = std::max(120.0f, impl_->cfg_.sgfq_lexical_bypass_score);
+    if (plan.top_direct_score < bypass) return true;
+    bool has_hop = false;
+    float sum_sc = 0.0f;
+    for (const auto& sp : plan.spans) {
+        if (sp.hop_depth > 0) has_hop = true;
+        sum_sc += sp.score;
+    }
+    if (has_hop && plan.spans.size() >= 3) return true;
+    if (plan.spans.size() >= 3 && plan.top_direct_score < 250.0f) {
+        const float avg_sc = sum_sc / static_cast<float>(plan.spans.size());
+        if (avg_sc > 0.0f && plan.top_direct_score < 1.35f * avg_sc) return true;
+    }
+    return false;
+}
+
+bool SgfOrbitalMemory::fuse_sgfq_candidates(RehydrationPlan& plan,
+                                            const float* q_mean_3x2x256,
+                                            const int32_t* all_prompt_tokens,
+                                            size_t prompt_len,
+                                            int32_t max_recalled_tokens,
+                                            int64_t anchor_end_pos,
+                                            int64_t window_start_pos) const {
+    if (!q_mean_3x2x256 || !all_prompt_tokens || prompt_len == 0 || max_recalled_tokens <= 0) return false;
+    impl_->flush_ingest();
+    std::lock_guard<std::mutex> lk(impl_->mu_);
+    if (!impl_->cfg_.sgfq_enabled) return false;
+
+    const float bypass = std::max(120.0f, impl_->cfg_.sgfq_lexical_bypass_score);
+    const bool weak_lexical = plan.spans.empty() || plan.top_direct_score < 12.0f;
+    const bool mid_or_flat_lexical = !weak_lexical && (plan.top_direct_score < bypass || [&]() {
+        if (plan.spans.size() < 3 || plan.top_direct_score >= 250.0f) return false;
+        float sum = 0.0f;
+        for (const auto& sp : plan.spans) sum += sp.score;
+        const float avg = sum / static_cast<float>(plan.spans.size());
+        return avg > 0.0f && plan.top_direct_score < 1.35f * avg;
+    }());
+    const bool multi_span_rerank = !weak_lexical && plan.spans.size() >= 3;
+    if (!weak_lexical && !mid_or_flat_lexical && !multi_span_rerank) return false;
+
+    const int32_t k_cand = std::clamp(impl_->cfg_.sgfq_max_candidates, 1, 32);
+    const int32_t scan_k = multi_span_rerank ? std::max<int32_t>(k_cand * 4, 32) : std::max<int32_t>(k_cand * 3, 24);
+
+    // Score all 6 (layer_slot, kv_head) indices concurrently via SgfqFanoutPool so 1M aggregation <= 2.0 ms.
+    const SgfqKeyIndex* raw_idxs[kSgfqNumIndices]{};
+    for (size_t i = 0; i < kSgfqNumIndices; ++i) raw_idxs[i] = impl_->sgfq_idx_[i].get();
+    std::vector<SgfqAggHit> ranked = sgfq_score_and_aggregate(
+        raw_idxs, kSgfqNumIndices, q_mean_3x2x256, scan_k, anchor_end_pos, window_start_pos);
+    if (ranked.empty()) return false;
+
+    constexpr float kInvIdx = 1.0f / static_cast<float>(kSgfqNumIndices);
+
+    if (multi_span_rerank) {
+        // Prune ONLY hop_depth > 0 graph-expanded noise spans that lack semantic overlap with top SGFq hits.
+        // NEVER hard-prune hop_depth == 0 direct lexical targets (protects multi-value / var_track peaks).
+        auto sem_bonus_for = [&](int64_t s, int64_t e) -> float {
+            float best = 0.0f;
+            for (const auto& cand : ranked) {
+                if (cand.pos0 < e && cand.pos1 > s) {
+                    const float sc = cand.score_sum * kInvIdx + 0.08f * static_cast<float>(cand.votes);
+                    if (sc > best) best = sc;
+                }
+            }
+            return best;
+        };
+        std::vector<RehydrationSpan> kept;
+        int32_t used_rec = 0, used_pre = 0;
+        for (auto& sp : plan.spans) {
+            const float sb = sem_bonus_for(sp.orig_pos, sp.orig_end_pos);
+            if (sp.hop_depth > 0 && sb <= 0.0f) continue;
+            sp.score += sb * 25.0f;
+            used_rec += static_cast<int32_t>(sp.record_tokens.size());
+            used_pre += static_cast<int32_t>(sp.prefix_tokens.size());
+            kept.push_back(std::move(sp));
+        }
+        if (!kept.empty()) {
+            plan.spans = std::move(kept);
+            plan.total_record_tokens = used_rec;
+            plan.total_prefix_tokens = used_pre;
+        }
+    }
+
+    auto overlaps_existing = [&](int64_t s, int64_t e) -> bool {
+        for (const auto& sp : plan.spans) {
+            if (s < sp.orig_end_pos && e > sp.orig_pos) return true;
+        }
+        return false;
+    };
+
+    const int64_t plen_i64 = static_cast<int64_t>(prompt_len);
+    const int32_t pref_toks = impl_->cfg_.prefix_tokens;
+
+    if (weak_lexical) {
+        const int32_t sem_reserve = std::min<int32_t>(max_recalled_tokens,
+                                                      std::max<int32_t>(max_recalled_tokens / 2,
+                                                                        k_cand * impl_->cfg_.sgfq_block_tokens));
+        const int32_t lex_cap = max_recalled_tokens - sem_reserve;
+        if (plan.total_record_tokens > lex_cap && !plan.spans.empty()) {
+            std::sort(plan.spans.begin(), plan.spans.end(), [](const RehydrationSpan& a, const RehydrationSpan& b) {
+                return a.score > b.score;
+            });
+            std::vector<RehydrationSpan> kept;
+            int32_t used_rec = 0, used_pre = 0;
+            for (auto& sp : plan.spans) {
+                const int32_t rlen = static_cast<int32_t>(sp.record_tokens.size());
+                if (used_rec + rlen <= lex_cap) {
+                    used_rec += rlen;
+                    used_pre += static_cast<int32_t>(sp.prefix_tokens.size());
+                    kept.push_back(std::move(sp));
+                }
+            }
+            plan.spans = std::move(kept);
+            plan.total_record_tokens = used_rec;
+            plan.total_prefix_tokens = used_pre;
+        }
+    } else if (mid_or_flat_lexical) {
+        bool has_high_vote_novel = false;
+        for (const auto& cand : ranked) {
+            if (cand.votes < 2) continue;
+            const int64_t s = std::clamp<int64_t>(cand.pos0, anchor_end_pos, plen_i64);
+            const int64_t e = std::clamp<int64_t>(cand.pos1, s, std::min<int64_t>(window_start_pos, plen_i64));
+            if (e - s >= 16 && !overlaps_existing(s, e)) {
+                has_high_vote_novel = true;
+                break;
+            }
+        }
+        if (has_high_vote_novel) {
+            const int32_t sem_reserve = std::clamp<int32_t>((max_recalled_tokens * 35) / 100, 128, max_recalled_tokens / 2);
+            const int32_t lex_cap = std::max<int32_t>(0, max_recalled_tokens - sem_reserve);
+            if (plan.total_record_tokens > lex_cap && !plan.spans.empty()) {
+                std::sort(plan.spans.begin(), plan.spans.end(), [](const RehydrationSpan& a, const RehydrationSpan& b) {
+                    if (a.hop_depth != b.hop_depth) return a.hop_depth < b.hop_depth;
+                    return a.score > b.score;
+                });
+                std::vector<RehydrationSpan> kept;
+                int32_t used_rec = 0, used_pre = 0;
+                for (auto& sp : plan.spans) {
+                    const int32_t rlen = static_cast<int32_t>(sp.record_tokens.size());
+                    if (kept.empty() || used_rec + rlen <= lex_cap) {
+                        used_rec += rlen;
+                        used_pre += static_cast<int32_t>(sp.prefix_tokens.size());
+                        kept.push_back(std::move(sp));
+                    }
+                }
+                plan.spans = std::move(kept);
+                plan.total_record_tokens = used_rec;
+                plan.total_prefix_tokens = used_pre;
+            }
+        }
+    }
+
+    const int32_t max_add = weak_lexical ? k_cand : (mid_or_flat_lexical ? std::max<int32_t>(2, k_cand / 2) : 0);
+    int added = 0;
+    auto try_inject = [&](int min_votes) {
+        for (const auto& cand : ranked) {
+            if (added >= max_add) break;
+            if (cand.votes < min_votes) continue;
+            const int64_t s = std::clamp<int64_t>(cand.pos0, anchor_end_pos, plen_i64);
+            const int64_t e = std::clamp<int64_t>(cand.pos1, s, std::min<int64_t>(window_start_pos, plen_i64));
+            if (e <= s) continue;
+            if (overlaps_existing(s, e)) continue;
+            const int32_t avail = max_recalled_tokens - plan.total_record_tokens;
+            if (avail < 16) break;
+            const int64_t clip_e = std::min<int64_t>(e, s + avail);
+            const int64_t pre_s = std::max<int64_t>(0, s - pref_toks);
+
+            RehydrationSpan sp;
+            sp.record_id = 0x8000000000000000ULL | static_cast<uint64_t>(s);
+            sp.orig_pos = s;
+            sp.orig_end_pos = clip_e;
+            sp.prefix_orig_pos = pre_s;
+            if (s > pre_s) {
+                sp.prefix_tokens.assign(all_prompt_tokens + pre_s, all_prompt_tokens + s);
+            }
+            sp.record_tokens.assign(all_prompt_tokens + s, all_prompt_tokens + clip_e);
+            sp.score = cand.score_sum * kInvIdx + 0.08f * static_cast<float>(cand.votes);
+            sp.hop_depth = 0;
+            sp.is_superseded = false;
+
+            plan.total_record_tokens += static_cast<int32_t>(sp.record_tokens.size());
+            plan.total_prefix_tokens += static_cast<int32_t>(sp.prefix_tokens.size());
+            plan.spans.push_back(std::move(sp));
+            ++added;
+        }
+    };
+    if (max_add > 0) {
+        try_inject(2);
+        if (weak_lexical && added < max_add) {
+            try_inject(1);
+        }
+    }
+
+    if (added > 0 || multi_span_rerank) {
+        std::sort(plan.spans.begin(), plan.spans.end(), [](const RehydrationSpan& a, const RehydrationSpan& b) {
+            if (a.orig_pos != b.orig_pos) return a.orig_pos < b.orig_pos;
+            return a.record_id < b.record_id;
+        });
+    }
+    return added > 0 || multi_span_rerank;
+}
+
+size_t SgfOrbitalMemory::sgfq_bytes_used() const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->mu_);
+    size_t sum = 0;
+    for (size_t i = 0; i < kSgfqNumIndices; ++i) {
+        if (impl_->sgfq_idx_[i]) sum += impl_->sgfq_idx_[i]->bytes_used();
+    }
+    return sum;
 }
 
 OrbitalStats SgfOrbitalMemory::stats() const {

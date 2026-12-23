@@ -398,6 +398,18 @@ void test_variable_tracking_and_overwrites() {
         CHECK(txt.find("A = 10") != std::string::npos);
     }
 
+    // 2C-neg: Negated exclusion ("do NOT use the old/previous value") must NOT pull superseded A=10!
+    {
+        const std::string q = "Use the updated value of A; do NOT use the old value or previous value.";
+        auto qt = tok.encode(q);
+        auto plan = mem.plan_rehydration(qt.data(), qt.size(), 1024, anchor_end, window_start, q);
+        verify_exact_token_slices(corpus, plan, 1024, anchor_end, window_start);
+        const std::string txt = plan_text(tok, plan);
+        CHECK(txt.find("A = 99") != std::string::npos);
+        CHECK(txt.find("A = 10") == std::string::npos);
+        CHECK(plan.skipped_superseded >= 1);
+    }
+
     // 2D: Suite B #4 — ALPHA=4182, BETA=ALPHA, ALPHA=9731 -> ask current ALPHA and BETA!
     {
         const std::string q = "What are the current values of ALPHA and BETA?";
@@ -1268,6 +1280,130 @@ void test_real_codebase_512k_1m_regression() {
     run_tier("1M", 980000);
 }
 
+static void test_t16_format_antihijack_var_chain_and_multi_value() {
+    std::printf("\n[Test 10] T16 format-word anti-hijack, 3-step var chain, multi-value preservation & 6-index SGFq...\n");
+    TestTokenizer tok;
+    std::vector<int32_t> corpus;
+    auto append_text = [&](std::string_view s) {
+        auto t = tok.encode(s);
+        corpus.insert(corpus.end(), t.begin(), t.end());
+    };
+    const std::string json_cpp =
+        "bool DeviceSet::from_json(const std::string& buf, std::string& err) {\n"
+        "    const char* p = buf.data(); skip_ws(p); if (*p != '{') return false;\n"
+        "    const int ver = root.num_or(\"schema_version\", 0); // JSON object keys return only\n"
+        "    return extract_format_object(root, keys, archive_output);\n}\n";
+    auto append_json_noise = [&](size_t target) {
+        auto jt = tok.encode(json_cpp);
+        while (corpus.size() < target) corpus.insert(corpus.end(), jt.begin(), jt.end());
+    };
+
+    append_json_noise(1500);
+    // 3-step state chain: SET VAR_A -> SET VAR_B = VAR_A -> SET VAR_A
+    append_text("\n[STATE_LOG step=1] SET VAR_A = 5279\n");
+    append_json_noise(4000);
+    append_text("\n[CHECKPOINT_AUDIT] Registered recovery mirror for cluster ORION-X: MIRROR-111A\n");
+    append_json_noise(6500);
+    append_text("\n[STATE_LOG step=2] SET VAR_B = VAR_A\n");
+    append_json_noise(9000);
+    // Chinese needle buried in C++ JSON parser haystack
+    const size_t zh_pos = corpus.size();
+    append_text("\n\xE3\x80\x90\xE6\xA0\xB8\xE5\xBF\x83\xE9\x9B\x86\xE7\xBE\xA4\xE9\x85\x8D\xE7\xBD\xAE\xE3\x80\x91\xE5\x8D\x8E\xE5\x8C\x97\xE7\x81\xBE\xE5\xA4\x87\xE8\x8A\x82\xE7\x82\xB9\xE4\xBB\xA3\xE5\x8F\xB7\xE4\xB8\xBA CN-BJ-3862\xEF\xBC\x8C\xE4\xB8\xBB\xE6\x8E\xA7\xE7\x9B\x91\xE5\x90\xAC\xE7\xAB\xAF\xE5\x8F\xA3\xE4\xB8\xBA 31443\xEF\xBC\x8C\xE4\xBC\xA0\xE8\xBE\x93\xE5\x8A\xA0\xE5\xAF\x86\xE5\xA5\x97\xE4\xBB\xB6\xE4\xB8\xBA SM4-GCM-512\xE3\x80\x82\n");
+    const size_t zh_end = corpus.size();
+    append_json_noise(12000);
+    append_text("\n[CHECKPOINT_AUDIT] Registered recovery mirror for cluster ORION-X: MIRROR-222B\n");
+    append_json_noise(15000);
+    append_text("\n[STATE_LOG step=3] OVERWRITE VAR_A = 8146\n");
+    append_json_noise(18000);
+    append_text("\n[CHECKPOINT_AUDIT] Registered recovery mirror for cluster ORION-X: MIRROR-333C\n");
+    append_json_noise(22000);
+
+    OrbitalConfig cfg;
+    cfg.sgfq_enabled = true;
+    SgfOrbitalMemory mem(cfg);
+    mem.set_vocab(tok.vocab(), false);
+    mem.ingest_tokens(corpus.data(), corpus.size(), 0, 1);
+
+    // Populate 6-index SGFq keys (layers {2,5,8} x 2 heads) with strong signal at zh_pos
+    std::vector<float> k_bg(64 * 2 * 256, 0.05f);
+    std::vector<float> k_sig(64 * 2 * 256, 0.05f);
+    for (int t = 0; t < 64; ++t) {
+        for (int h = 0; h < 2; ++h) {
+            for (int d = 0; d < 32; ++d) k_sig[(t * 2 + h) * 256 + d] = (d % 2 == 0) ? 2.5f : -2.5f;
+        }
+    }
+    for (size_t pos = 0; pos + 64 <= corpus.size(); pos += 64) {
+        const bool is_zh = (pos < zh_end && zh_pos < pos + 64);
+        const float* src = is_zh ? k_sig.data() : k_bg.data();
+        for (int s = 0; s < 3; ++s) mem.ingest_sgfq_keys(s, static_cast<int64_t>(pos), 64, src);
+    }
+
+    const int64_t anchor_end = 512;
+    const int64_t win_start = static_cast<int64_t>(corpus.size()) - 2048;
+
+    // 10A: Chinese needle with "Return ONLY a JSON object with keys node_id, port, cipher" suffix
+    {
+        const std::string q =
+            "\xE8\xAF\xB7\xE4\xBB\x8E\xE3\x80\x90\xE6\xA0\xB8\xE5\xBF\x83\xE9\x9B\x86\xE7\xBE\xA4\xE9\x85\x8D\xE7\xBD\xAE\xE3\x80\x91\xE4\xB8\xAD\xE6\x8F\x90\xE5\x8F\x96\xE5\x8D\x8E\xE5\x8C\x97\xE7\x81\xBE\xE5\xA4\x87\xE8\x8A\x82\xE7\x82\xB9\xE4\xBF\xA1\xE6\x81\xAF. "
+            "Return ONLY a JSON object with keys node_id, port, cipher.";
+        auto qt = tok.encode(q);
+        auto plan = mem.plan_rehydration(qt.data(), qt.size(), 1024, anchor_end, win_start, q);
+        const std::string txt = plan_text(tok, plan);
+        CHECK(txt.find("CN-BJ-3862") != std::string::npos);
+        CHECK(txt.find("31443") != std::string::npos);
+        CHECK(txt.find("SM4-GCM-512") != std::string::npos);
+        CHECK(plan.spans.size() <= 2);
+    }
+
+    // 10B: Paraphrased weak lexical query with "Return ONLY a JSON object" -> SGFq 6-index rescues zh_pos!
+    {
+        const std::string q = "Return ONLY a JSON object with keys node_id, port, cipher.";
+        auto qt = tok.encode(q);
+        auto plan = mem.plan_rehydration(qt.data(), qt.size(), 1024, anchor_end, win_start, q);
+        CHECK(mem.should_run_sgfq(plan, 1024));
+        std::vector<float> q6(6 * 256, 0.05f);
+        for (int i = 0; i < 6; ++i) {
+            for (int d = 0; d < 32; ++d) q6[i * 256 + d] = (d % 2 == 0) ? 2.5f : -2.5f;
+        }
+        const bool fused = mem.fuse_sgfq_candidates(plan, q6.data(), corpus.data(), corpus.size(), 1024, anchor_end, win_start);
+        CHECK(fused);
+        std::vector<int32_t> merged;
+        for (const auto& sp : plan.spans) {
+            merged.insert(merged.end(), sp.record_tokens.begin(), sp.record_tokens.end());
+        }
+        const std::string merged_txt = tok.decode(merged.data(), merged.size());
+        CHECK(merged_txt.find("CN-BJ-3862") != std::string::npos);
+        CHECK(merged_txt.find("SM4-GCM-512") != std::string::npos);
+    }
+
+    // 10C: 3-step state chain SET VAR_A -> SET VAR_B = VAR_A -> OVERWRITE VAR_A retained in ascending orig_pos order
+    {
+        const std::string q = "Find all [STATE_LOG] assignments to VAR_A and VAR_B in order. Return ONLY a JSON object.";
+        auto qt = tok.encode(q);
+        auto plan = mem.plan_rehydration(qt.data(), qt.size(), 1024, anchor_end, win_start, q);
+        const std::string txt = plan_text(tok, plan);
+        const size_t p1 = txt.find("5279");
+        const size_t p2 = txt.find("VAR_B = VAR_A");
+        const size_t p3 = txt.find("8146");
+        CHECK(p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos);
+        CHECK(p1 < p2 && p2 < p3);
+        for (size_t i = 1; i < plan.spans.size(); ++i) CHECK(plan.spans[i - 1].orig_pos < plan.spans[i].orig_pos);
+    }
+
+    // 10D: multi_value preserves all 3 MIRROR-* hop=0 targets cleanly without C++ JSON noise
+    {
+        const std::string q = "List ALL recovery mirror IDs registered for cluster ORION-X (3 CHECKPOINT_AUDIT entries).";
+        auto qt = tok.encode(q);
+        auto plan = mem.plan_rehydration(qt.data(), qt.size(), 1024, anchor_end, win_start, q);
+        const std::string txt = plan_text(tok, plan);
+        CHECK(txt.find("MIRROR-111A") != std::string::npos);
+        CHECK(txt.find("MIRROR-222B") != std::string::npos);
+        CHECK(txt.find("MIRROR-333C") != std::string::npos);
+        CHECK(plan.spans.size() == 3);
+    }
+    std::printf("  PASS Test 10: format anti-hijack, SGFq 6-index rescue, 3-step var chain & 3-mirror preservation verified!\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1281,6 +1417,7 @@ int main() {
     test_high_diversity_1m_and_edge_cases();
     test_distractor_suppression_precision();
     test_real_codebase_512k_1m_regression();
-    std::printf("\nALL SGF ORBITAL WHITEBOX TESTS PASSED (9/9).\n");
+    test_t16_format_antihijack_var_chain_and_multi_value();
+    std::printf("\nALL SGF ORBITAL WHITEBOX TESTS PASSED (10/10).\n");
     return 0;
 }

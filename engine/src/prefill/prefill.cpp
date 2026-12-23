@@ -1859,6 +1859,12 @@ struct Prefill::Impl {
         const int32_t* d_rec_dst = nullptr;
         const int64_t* d_orig_pos = nullptr;
     } sgf_rehyd;
+    struct SgfqProbeCtx {
+        bool active = false;
+        double q_sum[6][256]{};
+        int64_t q_count[3]{};
+    } sgfq_probe;
+    std::vector<float> sgfq_host_buf;
 };
 
 namespace {
@@ -6040,7 +6046,48 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 m.sgf_rehyd.d_span_id + c0, m.sgf_rehyd.d_span_pos + c0,
                                 m.sgf_rehyd.d_keep_mask + c0, m.sgf_rehyd.d_rec_dst + c0, m.sgf_rehyd.d_orig_pos + c0,
                                 (int) T, m.attn, m.cs);
+                        } else if (m.sgfq_probe.active) {
+                            // T07/T16 SGFq non-mutating query probe: capture GQA-grouped pre-RoPE Q at QSA layers {2, 5, 8}
+                            if (qsa_index == 2 || qsa_index == 5 || qsa_index == 8) {
+                                const int slot = (qsa_index == 2) ? 0 : ((qsa_index == 5) ? 1 : 2);
+                                const size_t q_elems = (size_t) T * (size_t) kNHead * (size_t) kHeadDim;
+                                if (m.sgfq_host_buf.size() < q_elems) m.sgfq_host_buf.resize(q_elems);
+                                if (cudaMemcpyAsync(m.sgfq_host_buf.data(), m.q, q_elems * sizeof(float),
+                                                    cudaMemcpyDeviceToHost, m.cs) == cudaSuccess &&
+                                    cudaStreamSynchronize(m.cs) == cudaSuccess) {
+                                    const int64_t gqa_group = kNHead / std::max<int64_t>(1, kNKv);
+                                    for (int64_t t = 0; t < T; ++t) {
+                                        for (int64_t h = 0; h < kNKv && h < 2; ++h) {
+                                            double* dst = m.sgfq_probe.q_sum[slot * 2 + (int) h];
+                                            for (int64_t g_i = 0; g_i < gqa_group; ++g_i) {
+                                                const float* src = m.sgfq_host_buf.data() +
+                                                    ((size_t) t * (size_t) kNHead + (size_t) (h * gqa_group + g_i)) * (size_t) kHeadDim;
+                                                for (int d = 0; d < 256 && d < kHeadDim; ++d) dst[d] += (double) src[d];
+                                            }
+                                        }
+                                    }
+                                    m.sgfq_probe.q_count[slot] += T * gqa_group;
+                                }
+                            }
+                            const int64_t sgf_sub = (st.sgf->dev.lay.window_cap >= 4096) ? 1024 : 512;
+                            for (int64_t s0 = 0; s0 < T; s0 += sgf_sub) {
+                                const int nb = (int) std::min<int64_t>(sgf_sub, T - s0);
+                                strata::kernels::sgf_prefill_attn(
+                                    st.sgf->dev, m.q + s0 * kQW, m.Kc + s0 * kKvW, m.Vc + s0 * kKvW,
+                                    nb, m.attn + s0 * kQW, m.cs);
+                            }
                         } else {
+                            // T07/T16 SGFq: capture pre-RoPE RMSNormed K at representative QSA layers {2, 5, 8} when enabled
+                            if (on_sgfq_keys && (qsa_index == 2 || qsa_index == 5 || qsa_index == 8)) {
+                                const int slot = (qsa_index == 2) ? 0 : ((qsa_index == 5) ? 1 : 2);
+                                const size_t k_elems = (size_t) T * (size_t) kNKv * (size_t) kHeadDim;
+                                if (m.sgfq_host_buf.size() < k_elems) m.sgfq_host_buf.resize(k_elems);
+                                if (cudaMemcpyAsync(m.sgfq_host_buf.data(), m.Kc, k_elems * sizeof(float),
+                                                    cudaMemcpyDeviceToHost, m.cs) == cudaSuccess &&
+                                    cudaStreamSynchronize(m.cs) == cudaSuccess) {
+                                    on_sgfq_keys(slot, p0, T, m.sgfq_host_buf.data());
+                                }
+                            }
                             // Widen prefill sub-chunk to 1024 (wide) / 512 (compact) to cut launches & recomputes 2-4x
                             const int64_t sgf_sub = (st.sgf->dev.lay.window_cap >= 4096) ? 1024 : 512;
                             for (int64_t s0 = 0; s0 < T; s0 += sgf_sub) {
@@ -11639,15 +11686,16 @@ bool Prefill::run_sgf_rehydrate(const std::vector<SgfRehydrateSpan>& spans, std:
         on_stage_chunk = std::move(saved_on_stage);
     };
 
-    // Run strictly ONE span per run_impl call (resetting GDN & PLE state between spans) so the
-    // 30 recurrent GDN layers never bleed state across unrelated recalled spans!
+    // Pack chronological spans into causal batches up to max_batch so multi-step state chains
+    // (var_track step=1..4) and multi-value aggregations (3 mirrors) attend causally across
+    // earlier recalled spans in both GDN and QSA while staying 100% single-span identical for N=1.
     const int64_t max_batch = std::max<int64_t>(1, m.T);
     std::vector<int64_t> b_toks;
     std::vector<int32_t> b_sid, b_spos, b_dst;
     std::vector<uint8_t> b_keep;
     std::vector<int64_t> b_opos;
     int rec_cursor = 0;
-    int span_counter = 0;
+    int32_t batch_spos = 0;
 
     auto flush_batch = [&]() -> bool {
         if (b_toks.empty()) return true;
@@ -11679,7 +11727,7 @@ bool Prefill::run_sgf_rehydrate(const std::vector<SgfRehydrateSpan>& spans, std:
             err = "prefill(sgf_rehydrate): uploading rehydration metadata failed";
             return false;
         }
-        // Clean local GDN/PLE state before EVERY individual recalled span (0 cross-span GDN bleed)
+        // Clean local GDN/PLE state at the start of each packed causal rehydration batch.
         ss.reset_gdn_deferred(m.cs);
         if (gdn_floats > 0) cudaMemsetAsync(ss.gdn_state, 0, gdn_floats * sizeof(float), m.cs);
         if (ple_floats > 0 && ss.ple_hist != nullptr) cudaMemsetAsync(ss.ple_hist, 0, ple_floats * sizeof(float), m.cs);
@@ -11696,6 +11744,7 @@ bool Prefill::run_sgf_rehydrate(const std::vector<SgfRehydrateSpan>& spans, std:
         const bool ok = run_impl(b_toks.data(), (int64_t) n, 0, err);
         m.sgf_rehyd.active = false;
         b_toks.clear(); b_sid.clear(); b_spos.clear(); b_keep.clear(); b_dst.clear(); b_opos.clear();
+        batch_spos = 0;
         return ok;
     };
 
@@ -11704,28 +11753,37 @@ bool Prefill::run_sgf_rehydrate(const std::vector<SgfRehydrateSpan>& spans, std:
         const int64_t rlen = std::min<int64_t>(sp.record_len, recalled_cap - rec_cursor);
         if (rlen <= 0 || sp.record_tokens == nullptr) continue;
         int64_t plen = (sp.prefix_tokens != nullptr && sp.prefix_len > 0) ? sp.prefix_len : 0;
+        // For packed multi-span chronological batches, keep full prefix on the first span of the batch
+        // and compact prefix (<=16) on subsequent spans so adjacent steps stay close and fit in one pass.
+        if (!b_toks.empty() && plen > 16) plen = 16;
         if (plen + rlen > max_batch) {
             plen = std::max<int64_t>(0, max_batch - rlen);
         }
         const int64_t use_rlen = std::min<int64_t>(rlen, max_batch - plen);
-        const int32_t sid = span_counter++;
-        int32_t spos = 0;
+        if (!b_toks.empty() && (int64_t) b_toks.size() + plen + use_rlen > max_batch) {
+            if (!flush_batch()) { cleanup(); return false; }
+            plen = (sp.prefix_tokens != nullptr && sp.prefix_len > 0) ? sp.prefix_len : 0;
+            if (plen + rlen > max_batch) plen = std::max<int64_t>(0, max_batch - rlen);
+        }
+        const int64_t final_rlen = std::min<int64_t>(rlen, max_batch - plen);
         for (int64_t i = 0; i < plen; ++i) {
             b_toks.push_back((int64_t) sp.prefix_tokens[sp.prefix_len - plen + i]);
-            b_sid.push_back(sid);
-            b_spos.push_back(spos++);
+            b_sid.push_back(0);
+            b_spos.push_back(batch_spos++);
             b_keep.push_back(0);
             b_dst.push_back(-1);
             b_opos.push_back(std::max<int64_t>(0, sp.orig_pos - (plen - i)));
         }
-        for (int64_t i = 0; i < use_rlen; ++i) {
+        for (int64_t i = 0; i < final_rlen; ++i) {
             b_toks.push_back((int64_t) sp.record_tokens[i]);
-            b_sid.push_back(sid);
-            b_spos.push_back(spos++);
+            b_sid.push_back(0);
+            b_spos.push_back(batch_spos++);
             b_keep.push_back(1);
             b_dst.push_back(rec_cursor++);
             b_opos.push_back(sp.orig_pos + i);
         }
+    }
+    if (!b_toks.empty()) {
         if (!flush_batch()) { cleanup(); return false; }
     }
 
@@ -11734,6 +11792,92 @@ bool Prefill::run_sgf_rehydrate(const std::vector<SgfRehydrateSpan>& spans, std:
     cudaStreamSynchronize(m.cs);
     if (out_recalled_tokens) *out_recalled_tokens = rec_cursor;
     return true;
+}
+
+bool Prefill::probe_sgfq_queries(const int32_t* query_tokens, int64_t query_len, float* out_q_mean_3x2x256, std::string& err) {
+    if (!out_q_mean_3x2x256) return false;
+    std::memset(out_q_mean_3x2x256, 0, 6 * 256 * sizeof(float));
+    if (!impl_ || !impl_->g || !impl_->ss || !query_tokens || query_len <= 0) {
+        return false;
+    }
+    Impl& m = *impl_;
+    core::SessionState& ss = *m.ss;
+    const core::ModelGeometry& g = *m.g;
+    if (ss.qsa_alloc <= 0 || ss.qsa_states[ss.qsa_primary()].sgf == nullptr) {
+        return false;
+    }
+    const core::OnDevice on_device(m.device);
+
+    const size_t gdn_per_layer =
+        (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
+        (size_t) g.ssm_conv_channels * (size_t) std::max<int64_t>(0, g.ssm_d_conv - 1);
+    const size_t gdn_floats = (size_t) ss.gdn_alloc * gdn_per_layer;
+    const size_t r_floats = (size_t) g.hc * (size_t) g.n_embd;
+    const size_t ple_floats = (size_t) strata::kernels::NG_HIST * (size_t) strata::kernels::NG_HC_DIM;
+    std::vector<float> saved_gdn(gdn_floats);
+    std::vector<float> saved_r(r_floats);
+    std::vector<float> saved_ple(ple_floats);
+    const int32_t saved_ple_prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+    const int32_t saved_ple_tok = ss.ple_token;
+    const PrefillStats saved_stats = stats_;
+    auto saved_on_chunk = std::move(on_chunk);
+    auto saved_on_taps = std::move(on_taps);
+    auto saved_on_stage = std::move(on_stage_chunk);
+    auto saved_on_sgfq = std::move(on_sgfq_keys);
+    on_chunk = nullptr;
+    on_taps = nullptr;
+    on_stage_chunk = nullptr;
+    on_sgfq_keys = nullptr;
+
+    auto restore_all = [&]() {
+        m.sgfq_probe = Impl::SgfqProbeCtx{};
+        ss.reset_gdn_deferred(m.cs);
+        cudaStreamSynchronize(m.cs);
+        if (gdn_floats > 0) cudaMemcpy(ss.gdn_state, saved_gdn.data(), gdn_floats * sizeof(float), cudaMemcpyHostToDevice);
+        if (r_floats > 0) cudaMemcpy(ss.block.R, saved_r.data(), r_floats * sizeof(float), cudaMemcpyHostToDevice);
+        if (ple_floats > 0 && ss.ple_hist != nullptr)
+            cudaMemcpy(ss.ple_hist, saved_ple.data(), ple_floats * sizeof(float), cudaMemcpyHostToDevice);
+        ss.ple_prev[0] = saved_ple_prev[0];
+        ss.ple_prev[1] = saved_ple_prev[1];
+        ss.ple_token = saved_ple_tok;
+        stats_ = saved_stats;
+        on_chunk = std::move(saved_on_chunk);
+        on_taps = std::move(saved_on_taps);
+        on_stage_chunk = std::move(saved_on_stage);
+        on_sgfq_keys = std::move(saved_on_sgfq);
+    };
+
+    ss.flush_gdn_deferred(m.cs);
+    cudaStreamSynchronize(m.cs);
+    if ((gdn_floats > 0 && cudaMemcpy(saved_gdn.data(), ss.gdn_state, gdn_floats * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) ||
+        (r_floats > 0 && cudaMemcpy(saved_r.data(), ss.block.R, r_floats * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) ||
+        (ple_floats > 0 && ss.ple_hist != nullptr && cudaMemcpy(saved_ple.data(), ss.ple_hist, ple_floats * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)) {
+        err = "prefill(sgfq_probe): saving session state failed";
+        restore_all();
+        return false;
+    }
+
+    const int64_t use_len = std::min<int64_t>(query_len, std::max<int64_t>(1, m.T));
+    std::vector<int64_t> q64((size_t) use_len);
+    for (int64_t i = 0; i < use_len; ++i) q64[(size_t) i] = (int64_t) query_tokens[query_len - use_len + i];
+
+    m.sgfq_probe = Impl::SgfqProbeCtx{};
+    m.sgfq_probe.active = true;
+    const bool ok = run_impl(q64.data(), use_len, 0, err);
+    if (ok) {
+        for (int slot = 0; slot < 3; ++slot) {
+            const int64_t cnt = m.sgfq_probe.q_count[slot];
+            if (cnt > 0) {
+                const double inv_cnt = 1.0 / (double) cnt;
+                for (int h = 0; h < 2; ++h) {
+                    float* dst = out_q_mean_3x2x256 + (slot * 2 + h) * 256;
+                    for (int d = 0; d < 256; ++d) dst[d] = (float) (m.sgfq_probe.q_sum[slot * 2 + h][d] * inv_cnt);
+                }
+            }
+        }
+    }
+    restore_all();
+    return ok;
 }
 
 }  // namespace strata::prefill

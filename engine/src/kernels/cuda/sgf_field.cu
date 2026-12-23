@@ -31,6 +31,7 @@ constexpr int kNGroups = kHD / kGrp;   // 4
 constexpr int kTileS = 8;              // decode SMEM KV tile width (8 slots = 16 KiB SMEM)
 constexpr float kAttnScale = 0.0625f;  // 1 / sqrt(256)
 constexpr float kNegInf = -1.0e30f;
+constexpr float kSgfAnchorMaskedBias = -80.0f;  // finite mask for anchor slots superseded by [recalled] (NaN-safe in split-K)
 
 inline uint64_t align_up256(uint64_t n) { return (n + 255ull) & ~255ull; }
 
@@ -78,15 +79,92 @@ __device__ __forceinline__ int clamp_frame_pos(float fpos, int max_frame_pos) {
     return p;
 }
 
-__device__ __forceinline__ float compute_log_bias(float mass, float gamma) {
-    return (mass > 1.0f && gamma != 0.0f) ? (gamma * logf(mass)) : 0.0f;
+__device__ __forceinline__ float compute_gist_log_bias(float mass, const SgfControl& c, int anchor_cap) {
+    if (mass <= 1.0f || c.gamma == 0.0f) return 0.0f;
+    const float raw_log = logf(mass);
+    if (c.n_gist <= 0) return c.gamma * raw_log;
+    const int64_t comp = c.total_seen - (int64_t) c.n_anchor - (int64_t) c.n_window;
+    const float mean_m = (comp > 0) ? ((float) comp / (float) c.n_gist) : 0.0f;
+    // Preserve 100% bit-exact native gamma * log(mass) when a large [anchor] holds the working repo
+    // (agent <= 105K: anchor_cap > 4096 && mean_m <= 28, covering Suite C multi-turn refactoring).
+    // For gist-dominant layouts (wide/compact, anchor_cap <= 4096) from token 0, or long agent
+    // contexts (mean_m > 28, full damping by mean_m >= 40 / ~131K tokens), apply per-slot sublinear
+    // damping above slot mass > 40 so repetitive template mega-slots cannot inflate the softmax denominator.
+    const bool large_anchor = (anchor_cap > 4096);
+    constexpr float kLargeAnchorDampStart = 28.0f;
+    constexpr float kLargeAnchorDampLogSpan = 0.35667494f;  // log(40.0 / 28.0)
+    if (large_anchor && mean_m <= kLargeAnchorDampStart) return c.gamma * raw_log;
+    const float t = (!large_anchor)
+        ? 1.0f
+        : fminf(1.0f, logf(mean_m / kLargeAnchorDampStart) / kLargeAnchorDampLogSpan);
+    float damped_log = raw_log;
+    if (mass > kSgfGistMassKnee) {
+        constexpr float kLogGistMassKnee = 3.6888794541139363f;  // log(40.0)
+        damped_log = kLogGistMassKnee + kSgfGistSublinearBeta * logf(mass / kSgfGistMassKnee);
+    }
+    return c.gamma * ((1.0f - t) * raw_log + t * damped_log);
 }
 
-__device__ __forceinline__ float compute_recalled_log_bias(const SgfControl& c) {
-    if (c.n_gist <= 0 || c.gamma == 0.0f || c.recall_bias_scale <= 0.0f) return 0.0f;
+__device__ __forceinline__ float compute_recalled_log_bias(
+    const SgfControl& c, int n_recalled, float max_bias, float abs_override, int anchor_cap) {
+    if (c.n_gist <= 0 || c.gamma == 0.0f) return 0.0f;
+    if (abs_override >= 0.0f) return abs_override;
+    if (c.recall_bias_scale <= 0.0f) return 0.0f;
     const int64_t comp = c.total_seen - (int64_t) c.n_anchor - (int64_t) c.n_window;
-    const float mean_mass = fmaxf(1.0f, (float) (comp > 0 ? comp : 0) / (float) c.n_gist);
-    return c.recall_bias_scale * c.gamma * logf(mean_mass);
+    const float comp_f = (comp > 0) ? (float) comp : 0.0f;
+    if (comp_f <= 0.0f) return 0.0f;
+    const float mean_gist_mass = fmaxf(1.0f, comp_f / (float) c.n_gist);
+    // Short/medium gist-dominant docs (wide/compact, anchor_cap <= 4096, mean_gist_mass < 32):
+    // gist keys still represent only ~5-16 tokens each and stay sharp, so multi-span semantic recalls
+    // (>= 240 toks) receive up to +0.80 floor. For large-anchor layouts (agent Suite C) and long
+    // contexts (mean_gist_mass >= 32, covering 128K-1M agent/wide), keep the multi-span floor at +0.45
+    // so recalled blocks stay audible without triggering prompt-injection refusal.
+    const bool sharp_gist_layout = (anchor_cap <= 4096) && (mean_gist_mass < 32.0f);
+    const float sharp_t = sharp_gist_layout
+        ? fminf(1.0f, fmaxf(0.0f, (32.0f - mean_gist_mass) / 16.0f))
+        : 0.0f;
+    const float floor_amp = 0.45f + 0.35f * sharp_t;
+    const float multi_span_floor =
+        floor_amp * fminf(1.0f, fmaxf(0.0f, ((float) n_recalled - 160.0f) / 80.0f));
+    float bias = multi_span_floor;
+    if (mean_gist_mass > kSgfRecallMassKnee) {
+        const float long_bias =
+            c.recall_bias_scale * c.gamma * kSgfRecallSublinearAlpha * logf(mean_gist_mass / kSgfRecallMassKnee);
+        if (long_bias > bias) bias = long_bias;
+    }
+    if (n_recalled > 0 && c.n_window > 0) {
+        const float share_cap = logf(fmaxf(1.0f, (float) c.n_window / (float) n_recalled)) + 1.0f;
+        if (bias > share_cap) bias = share_cap;
+    }
+    if (max_bias >= 0.0f && bias > max_bias) bias = max_bias;
+    return fmaxf(0.0f, bias);
+}
+
+inline int sgf_rehydrate_sink_cap_host() {
+    if (const char* env = std::getenv("STRATA_SGF_REHYDRATE_SINK_CAP"); env != nullptr && env[0] != '\0') {
+        char* endp = nullptr;
+        const long parsed = std::strtol(env, &endp, 10);
+        if (endp != env && parsed >= 0) return static_cast<int>(parsed);
+    }
+    return kSgfRehydrateSinkCap;
+}
+
+inline float sgf_recall_bias_max_host() {
+    if (const char* env = std::getenv("STRATA_SGF_RECALL_BIAS_MAX"); env != nullptr && env[0] != '\0') {
+        char* endp = nullptr;
+        const float parsed = std::strtof(env, &endp);
+        if (endp != env && std::isfinite(parsed) && parsed >= 0.0f) return parsed;
+    }
+    return kSgfRecallBiasMax;
+}
+
+inline float sgf_recall_bias_abs_host() {
+    if (const char* env = std::getenv("STRATA_SGF_RECALL_BIAS_ABS"); env != nullptr && env[0] != '\0') {
+        char* endp = nullptr;
+        const float parsed = std::strtof(env, &endp);
+        if (endp != env && std::isfinite(parsed) && parsed >= 0.0f) return parsed;
+    }
+    return -1.0f;
 }
 
 __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
@@ -312,6 +390,12 @@ __global__ void sgf_ctrl_init_kernel(SgfControl* ctrl, float gamma, float recall
         ctrl->frame_recalled_start = 0.0f;
         ctrl->frame_win_start = 0.0f;
         ctrl->gamma = gamma;
+    }
+}
+
+__global__ void sgf_set_recall_bias_kernel(SgfControl* ctrl, float scale) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        ctrl->recall_bias_scale = scale;
     }
 }
 
@@ -688,7 +772,7 @@ __global__ void sgf_absorb_drain_kernel(SgfFieldDevice f, int drain_req) {
         const size_t dmeta = (size_t) h * (size_t) f.lay.total_cap + (size_t) dst_slot;
         const float m = f.mass[smeta];
         f.mass[dmeta] = m;
-        f.log_bias[dmeta] = compute_log_bias(m, c.gamma);
+        f.log_bias[dmeta] = compute_gist_log_bias(m, c, f.lay.anchor_cap);
         f.rep_pos[dmeta] = f.rep_pos[smeta];
         f.frame_pos[dmeta] = f.frame_pos[smeta];
         f.activity[dmeta] = 0.0f;
@@ -934,7 +1018,7 @@ __global__ void sgf_absorb_merge_kernel(SgfFieldDevice f) {
 
     if (warp == 0 && lane == 0) {
         f.mass[gmeta] = m_tot;
-        f.log_bias[gmeta] = compute_log_bias(m_tot, c.gamma);
+        f.log_bias[gmeta] = compute_gist_log_bias(m_tot, c, f.lay.anchor_cap);
         f.rep_pos[gmeta] = p_acc * inv_m;
         f.activity[gmeta] *= 0.90f;
         f.gist_hits[hit_idx] = 0;
@@ -943,7 +1027,7 @@ __global__ void sgf_absorb_merge_kernel(SgfFieldDevice f) {
 
 // Step D: GPU Bitonic Sort + Integer Minimum-Spacing Spread for Composed RoPE Frame
 // Grid: (n_kv), Block: 512 (handles gist_cap <= 2048 in 16 KiB SMEM!)
-__global__ void sgf_recompute_frame_pos_kernel(SgfFieldDevice f) {
+__global__ void sgf_recompute_frame_pos_kernel(SgfFieldDevice f, float max_bias, float abs_override) {
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
     if (h >= f.lay.n_head_kv) return;
@@ -1032,14 +1116,16 @@ __global__ void sgf_recompute_frame_pos_kernel(SgfFieldDevice f) {
 
         for (int r = tid; r < n_gist; r += blockDim.x) {
             const int g_slot = f.lay.off_gist + sh_idx[r];
-            f.frame_pos[h_meta + (size_t) g_slot] = (float) n_anchor + sh_pos[r];
+            const size_t gmeta = h_meta + (size_t) g_slot;
+            f.frame_pos[gmeta] = (float) n_anchor + sh_pos[r];
+            f.log_bias[gmeta] = compute_gist_log_bias(f.mass[gmeta], c, f.lay.anchor_cap);
         }
     }
 
     const float fg_end = (float) (n_anchor + S_gist);
     const float frec_start = fg_end;
     const float fwin_start = frec_start + (float) n_recalled;
-    const float rec_bias = compute_recalled_log_bias(c);
+    const float rec_bias = compute_recalled_log_bias(c, n_recalled, max_bias, abs_override, f.lay.anchor_cap);
 
     for (int r = tid; r < n_recalled; r += blockDim.x) {
         const size_t rmeta = h_meta + (size_t) (f.lay.off_recalled + r);
@@ -1438,14 +1524,14 @@ __global__ void sgf_rehydrate_write_kernel(SgfFieldDevice f, const float* __rest
     }
 }
 
-// Rehydration Attention: token t attends ONLY to [anchor] + causal tokens j <= t in the SAME span.
+// Rehydration Attention: token t attends ONLY to [anchor[0..sink_n-1]] + causal tokens j <= t in the SAME span.
 // Grid: (n_tok, n_kv), Block: 256 (8 warps = 8 GQA query heads)
 template <bool IS_FP16>
 __global__ void sgf_rehydrate_attn_kernel(SgfFieldDevice f, const float* __restrict__ q_pre,
                                           const float* __restrict__ k_pre, const float* __restrict__ v_cur,
                                           const int32_t* __restrict__ d_span_id,
                                           const int32_t* __restrict__ d_span_pos,
-                                          int n_tok, float* __restrict__ attn_out) {
+                                          int n_tok, int sink_cap, float* __restrict__ attn_out) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int warp_id = threadIdx.x >> 5;
@@ -1458,13 +1544,14 @@ __global__ void sgf_rehydrate_attn_kernel(SgfFieldDevice f, const float* __restr
 
     const SgfControl c = *f.ctrl;
     const int n_anchor = c.n_anchor;
+    const int sink_n = (sink_cap > 0 && n_anchor > sink_cap) ? sink_cap : n_anchor;
     const int qh = h * G + warp_id;
     const int my_span = d_span_id[t];
     const int my_spos = d_span_pos[t];
 
     const float4* qp = reinterpret_cast<const float4*>(q_pre + ((size_t) t * (size_t) n_q + (size_t) qh) * kHD);
     float4 qlo = qp[lane], qhi = qp[32 + lane];
-    const int pos_q = clamp_frame_pos((float) (n_anchor + my_spos), f.max_frame_pos);
+    const int pos_q = clamp_frame_pos((float) (sink_n + my_spos), f.max_frame_pos);
     apply_neox_rot_quad(qlo, pos_q, lane, f.cos_tab, f.sin_tab);
 
     float m_i = kNegInf, l_i = 0.0f;
@@ -1483,9 +1570,9 @@ __global__ void sgf_rehydrate_attn_kernel(SgfFieldDevice f, const float* __restr
     __syncthreads();
     const int span_lo = sh_span_lo;
 
-    // 1. Attend to [anchor] (positions 0 .. n_anchor - 1)
-    for (int tile_start = 0; tile_start < n_anchor; tile_start += kTileS) {
-        const int tile_n = (tile_start + kTileS <= n_anchor) ? kTileS : (n_anchor - tile_start);
+    // 1. Attend to [anchor] attention sink prefix (positions 0 .. sink_n - 1)
+    for (int tile_start = 0; tile_start < sink_n; tile_start += kTileS) {
+        const int tile_n = (tile_start + kTileS <= sink_n) ? kTileS : (sink_n - tile_start);
         if (warp_id < tile_n) {
             const int phys = f.lay.off_anchor + tile_start + warp_id;
             const int k_pos = clamp_frame_pos((float) (tile_start + warp_id), f.max_frame_pos);
@@ -1528,7 +1615,7 @@ __global__ void sgf_rehydrate_attn_kernel(SgfFieldDevice f, const float* __restr
             const float4* kp = reinterpret_cast<const float4*>(k_pre + kv_off);
             const float4* vp = reinterpret_cast<const float4*>(v_cur + kv_off);
             float4 klo = kp[lane], khi = kp[32 + lane];
-            const int k_pos = clamp_frame_pos((float) (n_anchor + d_span_pos[j_tok]), f.max_frame_pos);
+            const int k_pos = clamp_frame_pos((float) (sink_n + d_span_pos[j_tok]), f.max_frame_pos);
             apply_neox_rot_quad(klo, k_pos, lane, f.cos_tab, f.sin_tab);
             sh_k4[warp_id][lane] = klo;
             sh_k4[warp_id][32 + lane] = khi;
@@ -1561,8 +1648,10 @@ __global__ void sgf_rehydrate_attn_kernel(SgfFieldDevice f, const float* __restr
     out4[32 + lane] = make_float4(ohi.x * inv, ohi.y * inv, ohi.z * inv, ohi.w * inv);
 }
 
-// Realign [recalled] & [window] frame_pos after clear (n_recalled=0) or finalize (n_recalled=N)
-__global__ void sgf_recalled_set_kernel(SgfFieldDevice f, int n_recalled) {
+// Realign [recalled] & [window] frame_pos after clear (n_recalled=0) or finalize (n_recalled=N),
+// and deduplicate any [anchor] slots in [sink_cap, n_anchor) covered by active [recalled] spans.
+__global__ void sgf_recalled_set_kernel(SgfFieldDevice f, int n_recalled, float max_bias, float abs_override,
+                                        int sink_cap) {
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
     if (h >= f.lay.n_head_kv) return;
@@ -1572,14 +1661,28 @@ __global__ void sgf_recalled_set_kernel(SgfFieldDevice f, int n_recalled) {
     const size_t h_meta = (size_t) h * (size_t) f.lay.total_cap;
     const float frec_start = c.frame_recalled_start;
     const float fwin_start = frec_start + (float) nr;
-    const float rec_bias = compute_recalled_log_bias(c);
+    const float rec_bias = compute_recalled_log_bias(c, nr, max_bias, abs_override, f.lay.anchor_cap);
+    const int eff_sink = (sink_cap > 0) ? sink_cap : 0;
 
+    // 1. Always restore all active [anchor] log_bias to 0.0f before applying any new overlap mask.
+    const int na = (c.n_anchor < f.lay.anchor_cap) ? c.n_anchor : f.lay.anchor_cap;
+    for (int a = tid; a < na; a += blockDim.x) {
+        f.log_bias[h_meta + (size_t) (f.lay.off_anchor + a)] = 0.0f;
+    }
+    __syncthreads();
+
+    // 2. Populate [recalled] metadata and mask superseded [sink_cap, n_anchor) anchor duplicates
+    //    with a finite large negative bias (-80.0f) so split-K / prefill softmax stays strictly NaN-free.
     for (int r = tid; r < f.lay.recalled_cap; r += blockDim.x) {
         const size_t midx = h_meta + (size_t) (f.lay.off_recalled + r);
         if (r < nr) {
             f.frame_pos[midx] = frec_start + (float) r;
             f.log_bias[midx] = rec_bias;
             f.valid[midx] = 1;
+            const int opos = __float2int_rn(f.rep_pos[midx]);
+            if (opos >= eff_sink && opos < na) {
+                f.log_bias[h_meta + (size_t) (f.lay.off_anchor + opos)] = kSgfAnchorMaskedBias;
+            }
         } else {
             f.log_bias[midx] = 0.0f;
             f.valid[midx] = 0;
@@ -1593,6 +1696,24 @@ __global__ void sgf_recalled_set_kernel(SgfFieldDevice f, int n_recalled) {
     if (h == 0 && tid == 0) {
         f.ctrl->n_recalled = nr;
         f.ctrl->frame_win_start = fwin_start;
+    }
+}
+
+__global__ void sgf_mask_anchor_ranges_kernel(SgfFieldDevice f, SgfAnchorMaskRanges ranges, int sink_cap) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (h >= f.lay.n_head_kv || ranges.count <= 0) return;
+
+    const int n_anchor = (f.ctrl->n_anchor < f.lay.anchor_cap) ? f.ctrl->n_anchor : f.lay.anchor_cap;
+    const int eff_sink = (sink_cap > 0) ? sink_cap : 0;
+    const size_t h_meta = (size_t) h * (size_t) f.lay.total_cap;
+    const int n_r = (ranges.count < kSgfMaxAnchorMaskRanges) ? ranges.count : kSgfMaxAnchorMaskRanges;
+    for (int m = 0; m < n_r; ++m) {
+        const int s = (ranges.start[m] > eff_sink) ? ranges.start[m] : eff_sink;
+        const int e = (ranges.end[m] < n_anchor) ? ranges.end[m] : n_anchor;
+        for (int a = s + tid; a < e; a += blockDim.x) {
+            f.log_bias[h_meta + (size_t) (f.lay.off_anchor + a)] = kSgfAnchorMaskedBias;
+        }
     }
 }
 
@@ -1698,13 +1819,20 @@ void sgf_field_zero(const SgfFieldDevice& f, float gamma, void* stream) {
     cudaMemsetAsync(f.gist_hits, 0, (size_t) f.lay.n_head_kv * (size_t) f.lay.gist_cap * sizeof(int32_t), cs);
     cudaMemsetAsync(f.gist_inv_norm, 0, (size_t) f.lay.n_head_kv * (size_t) f.lay.gist_cap * sizeof(float), cs);
     cudaMemsetAsync(f.gist_cost_bias, 0, (size_t) f.lay.n_head_kv * (size_t) f.lay.gist_cap * sizeof(float), cs);
-    float recall_bias_scale = 1.0f;
+    float recall_bias_scale = 0.5f;
     if (const char* env = std::getenv("STRATA_SGF_RECALL_BIAS_SCALE"); env != nullptr && env[0] != '\0') {
         const float parsed = std::strtof(env, nullptr);
         if (std::isfinite(parsed) && parsed >= 0.0f) recall_bias_scale = parsed;
     }
     sgf_ctrl_init_kernel<<<1, 1, 0, cs>>>(f.ctrl, gamma, recall_bias_scale);
     check_cuda("sgf_field_zero");
+}
+
+void sgf_set_recall_bias_scale(const SgfFieldDevice& f, float scale, void* stream) {
+    if (!f.ctrl || !std::isfinite(scale) || scale < 0.0f) return;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    sgf_set_recall_bias_kernel<<<1, 1, 0, cs>>>(f.ctrl, scale);
+    check_cuda("sgf_set_recall_bias_scale");
 }
 
 void sgf_stage_drafts(const SgfFieldDevice& f, const float* k_pre, const float* v_cur, int n_tok, void* stream,
@@ -1797,7 +1925,8 @@ void sgf_absorb_batch(const SgfFieldDevice& f, int drain_count, void* stream, bo
         sgf_absorb_merge_kernel<false><<<mgrid, 64, 0, cs>>>(f);
     }
     if (recompute_frame) {
-        sgf_recompute_frame_pos_kernel<<<(unsigned) f.lay.n_head_kv, 512, 0, cs>>>(f);
+        sgf_recompute_frame_pos_kernel<<<(unsigned) f.lay.n_head_kv, 512, 0, cs>>>(
+            f, sgf_recall_bias_max_host(), sgf_recall_bias_abs_host());
     }
     check_cuda("sgf_absorb_batch");
 }
@@ -1831,7 +1960,8 @@ void sgf_prefill_append(const SgfFieldDevice& f, const float* k_pre, const float
 
 void sgf_recalled_clear(const SgfFieldDevice& f, void* stream) {
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    sgf_recalled_set_kernel<<<(unsigned) f.lay.n_head_kv, 256, 0, cs>>>(f, 0);
+    sgf_recalled_set_kernel<<<(unsigned) f.lay.n_head_kv, 256, 0, cs>>>(
+        f, 0, sgf_recall_bias_max_host(), sgf_recall_bias_abs_host(), sgf_rehydrate_sink_cap_host());
     check_cuda("sgf_recalled_clear");
 }
 
@@ -1842,22 +1972,32 @@ void sgf_rehydrate_attn_and_append(const SgfFieldDevice& f, const float* q_pre, 
     if (n_tok <= 0) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const int G = f.lay.n_head_q / f.lay.n_head_kv;
+    const int sink_cap = sgf_rehydrate_sink_cap_host();
     const dim3 wgrid((unsigned) n_tok, (unsigned) f.lay.n_head_kv);
     const dim3 agrid((unsigned) n_tok, (unsigned) f.lay.n_head_kv);
     if (f.lay.dtype == SgfDtype::Fp16) {
         sgf_rehydrate_write_kernel<true><<<wgrid, 64, 0, cs>>>(f, k_pre, v_cur, d_keep_mask, d_rec_dst, d_orig_pos, n_tok);
-        sgf_rehydrate_attn_kernel<true><<<agrid, (unsigned) (G * 32), 0, cs>>>(f, q_pre, k_pre, v_cur, d_span_id, d_span_pos, n_tok, attn_out);
+        sgf_rehydrate_attn_kernel<true><<<agrid, (unsigned) (G * 32), 0, cs>>>(f, q_pre, k_pre, v_cur, d_span_id, d_span_pos, n_tok, sink_cap, attn_out);
     } else {
         sgf_rehydrate_write_kernel<false><<<wgrid, 64, 0, cs>>>(f, k_pre, v_cur, d_keep_mask, d_rec_dst, d_orig_pos, n_tok);
-        sgf_rehydrate_attn_kernel<false><<<agrid, (unsigned) (G * 32), 0, cs>>>(f, q_pre, k_pre, v_cur, d_span_id, d_span_pos, n_tok, attn_out);
+        sgf_rehydrate_attn_kernel<false><<<agrid, (unsigned) (G * 32), 0, cs>>>(f, q_pre, k_pre, v_cur, d_span_id, d_span_pos, n_tok, sink_cap, attn_out);
     }
     check_cuda("sgf_rehydrate_attn_and_append");
 }
 
 void sgf_recalled_finalize(const SgfFieldDevice& f, int n_recalled, void* stream) {
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    sgf_recalled_set_kernel<<<(unsigned) f.lay.n_head_kv, 256, 0, cs>>>(f, n_recalled);
+    sgf_recalled_set_kernel<<<(unsigned) f.lay.n_head_kv, 256, 0, cs>>>(
+        f, n_recalled, sgf_recall_bias_max_host(), sgf_recall_bias_abs_host(), sgf_rehydrate_sink_cap_host());
     check_cuda("sgf_recalled_finalize");
+}
+
+void sgf_mask_anchor_ranges(const SgfFieldDevice& f, const SgfAnchorMaskRanges& ranges, void* stream) {
+    if (ranges.count <= 0) return;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    sgf_mask_anchor_ranges_kernel<<<(unsigned) f.lay.n_head_kv, 256, 0, cs>>>(
+        f, ranges, sgf_rehydrate_sink_cap_host());
+    check_cuda("sgf_mask_anchor_ranges");
 }
 
 }  // namespace strata::kernels

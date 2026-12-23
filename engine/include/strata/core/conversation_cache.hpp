@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/sgf_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -132,12 +133,15 @@ struct ConversationCheckpoint {
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
+    // GPU-Native SGF session snapshot (populated only when --kv-mode sgf is active).
+    SgfSessionSnapshot sgf;
 
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
+        for (const auto& ls : sgf.layers) n += ls.raw_bytes.capacity();
         return n;
     }
 };
@@ -356,6 +360,12 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    // SGF multi-session isolation (T06): per-session Orbital Memory snapshot attached to parked SGF conversation
+    // Held as type-erased shared_ptr<void> so header-only tests do not require linking sgf_orbital.cpp.
+    std::shared_ptr<void> sgf_orbital;
+    size_t sgf_orbital_bytes = 0;
+    int64_t sgf_orbital_ingested = 0;
+    int32_t sgf_orbital_turn = 0;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -369,6 +379,7 @@ struct SavedConversation {
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
+        n += sgf_orbital_bytes;
         return n;
     }
     bool has_shared_segments() const {
@@ -404,6 +415,18 @@ template<class Session, class State>
 bool conversation_restore_backed(const SavedConversation& image, const Session& ss,
                                  const State* draft, std::string& error) {
     const size_t layers = ss.qsa_alloc > 0 ? (size_t) ss.qsa_alloc : 0;
+    if (image.live.sgf.valid()) {
+        const size_t expected = draft ? 1u : 0u;
+        if (image.kv.size() != expected) {
+            error = "conversation snapshot: invalid SGF draft K/V layer count";
+            return false;
+        }
+        if (draft && draft->host_cells && image.kv[0].cells > draft->host_cells) {
+            error = "conversation snapshot: draft K/V exceeds committed host memory";
+            return false;
+        }
+        return true;
+    }
     if (image.kv.size() != layers + (draft ? 1 : 0)) {
         error = "conversation snapshot: invalid K/V layer count";
         return false;

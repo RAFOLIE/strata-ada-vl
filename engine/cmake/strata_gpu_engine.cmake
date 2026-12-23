@@ -9,8 +9,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/io_priority.cpp src/core/graph.cpp src/core/weights.cpp
                                src/core/layout.cpp)
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
-  target_compile_definitions(strata_core PUBLIC STRATA_HAVE_DFLASH2=1)
+  # v12: DFlash2 disabled/removed in favor of MTP-only drafting (smaller binary & lower maintenance).
   if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60)
     # the runtime device check (src/core/device.cu) admits the cards this build was made for (#236)
     target_compile_definitions(strata_core PRIVATE STRATA_EXPERIMENTAL_SM60=1)
@@ -98,7 +97,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/tree_verify_kernels.cu
-                          src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/rdna_gr.cu
                           src/kernels/cuda/rdna_mmvq.cu
@@ -335,17 +333,50 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp
     src/core/sgf_state.cpp)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/sgf_orbital.cpp")
     target_sources(strata_engine PRIVATE src/core/sgf_orbital.cpp)
+    if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT STRATA_ISA_FLOOR STREQUAL "avx")
+      set_source_files_properties(src/core/sgf_orbital.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/sgfq_index.cpp")
+    target_sources(strata_engine PRIVATE src/core/sgfq_index.cpp)
+    if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT STRATA_ISA_FLOOR STREQUAL "avx")
+      set_source_files_properties(src/core/sgfq_index.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
   endif()
   if(STRATA_ENABLE_CUDA)
     add_executable(sgf_field_test EXCLUDE_FROM_ALL src/kernels/sgf_field_test.cpp)
     target_include_directories(sgf_field_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(sgf_field_test PRIVATE strata_engine strata_kernels CUDA::cudart)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/route_and_plan_16_test.cpp")
+      add_executable(route_and_plan_16_test EXCLUDE_FROM_ALL src/kernels/route_and_plan_16_test.cpp)
+      target_include_directories(route_and_plan_16_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+      target_link_libraries(route_and_plan_16_test PRIVATE strata_kernels CUDA::cudart)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/sgf_sparse_snapshot_test.cpp")
+      add_executable(sgf_sparse_snapshot_test EXCLUDE_FROM_ALL src/kernels/sgf_sparse_snapshot_test.cpp)
+      target_include_directories(sgf_sparse_snapshot_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+      target_link_libraries(sgf_sparse_snapshot_test PRIVATE strata_engine strata_kernels CUDA::cudart)
+    endif()
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/sgf_orbital_test.cpp")
+    add_executable(sgf_orbital_test EXCLUDE_FROM_ALL src/core/sgf_orbital_test.cpp src/core/sgf_orbital.cpp src/core/sgfq_index.cpp)
+    target_include_directories(sgf_orbital_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT STRATA_ISA_FLOOR STREQUAL "avx")
+      target_compile_options(sgf_orbital_test PRIVATE /arch:AVX2)
+    endif()
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/sgfq_index_test.cpp")
+    add_executable(sgfq_index_test EXCLUDE_FROM_ALL src/core/sgfq_index_test.cpp src/core/sgfq_index.cpp)
+    target_include_directories(sgfq_index_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT STRATA_ISA_FLOOR STREQUAL "avx")
+      target_compile_options(sgfq_index_test PRIVATE /arch:AVX2)
+    endif()
   endif()
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -463,11 +494,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(pending_cuda_error_test PRIVATE strata_engine)
     add_test(NAME pending_cuda_error_test COMMAND pending_cuda_error_test)
     set_tests_properties(pending_cuda_error_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-    # Dflash2Drafter::copy_state_from() and reset() clear stale deferred-row spans
-    add_executable(dflash2_clear_deferred_test tests/core/dflash2_clear_deferred_test.cpp)
-    target_link_libraries(dflash2_clear_deferred_test PRIVATE strata_engine)
-    add_test(NAME dflash2_clear_deferred_test COMMAND dflash2_clear_deferred_test)
-    set_tests_properties(dflash2_clear_deferred_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # STRATA_MMQ_DIRECT: slot_guard / slot_room / slot_tail on the uniform and the sized cache, and the default
     # (no guard) sized layout unchanged
     add_executable(expert_cache_slot_guard_test tests/core/expert_cache_slot_guard_test.cpp)
@@ -558,37 +584,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(kv_host_dma_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 
-  # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
-  # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
-  add_executable(dflash2_parity EXCLUDE_FROM_ALL src/core/dflash2_parity.cpp)
-  target_include_directories(dflash2_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(dflash2_parity PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
-  add_executable(dflash2_q4_parity EXCLUDE_FROM_ALL src/core/dflash2_q4_parity.cpp)
-  target_include_directories(dflash2_q4_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(dflash2_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  add_executable(dflash2_ring_test EXCLUDE_FROM_ALL src/core/dflash2_ring_test.cpp)   # the drafter's ring log and rebuild against an uninterrupted update sequence
-  target_include_directories(dflash2_ring_test PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(dflash2_ring_test PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
-  add_executable(dflash2_gemm_bench EXCLUDE_FROM_ALL src/core/dflash2_gemm_bench.cpp)
-  target_include_directories(dflash2_gemm_bench PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(dflash2_gemm_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  add_executable(dflash2_launch_bench EXCLUDE_FROM_ALL src/core/dflash2_launch_bench.cu)
-  target_include_directories(dflash2_launch_bench PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(dflash2_launch_bench PRIVATE ${_strata_gpu_runtime_target})
-  add_executable(dflash2_bw_bench EXCLUDE_FROM_ALL src/core/dflash2_bw_bench.cu)
-  target_include_directories(dflash2_bw_bench PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(dflash2_bw_bench PRIVATE ${_strata_gpu_runtime_target})
-  add_executable(dflash2_small_bench EXCLUDE_FROM_ALL src/core/dflash2_small_bench.cpp)
-  target_include_directories(dflash2_small_bench PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(dflash2_small_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-    add_executable(dflash2_q4lite_test tests/core/dflash2_q4lite_test.cpp)
-    target_include_directories(dflash2_q4lite_test PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(dflash2_q4lite_test PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
-  endif()
-  add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
-  target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  # v12: DFlash2 bench/parity targets removed.
 
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
@@ -609,6 +605,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
+  option(STRATA_WITH_QWEN35 "Build and link Qwen3.5/3.6 engine path" OFF)
+  if(STRATA_WITH_QWEN35)
   add_executable(strata-q36ref src/qwen35/q36ref.cu)
   target_include_directories(strata-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-q36ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
@@ -631,6 +629,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
   target_link_libraries(strata PRIVATE strata_qwen35)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
+  endif()
   endif()
 
   if(STRATA_ENABLE_HIP)

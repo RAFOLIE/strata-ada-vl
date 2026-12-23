@@ -50,7 +50,7 @@ public:
         for (const auto& s : other.segments_) {
             auto seg = std::make_shared<Segment>();
             seg->reserve(s.len);
-            seg->resize(s.len);
+            seg->resize_uninit(s.len);
             if (s.len) std::memcpy(seg->data(), s.buf->data(), s.len);
             segments_.push_back(SegmentRef{std::move(seg), s.len});
         }
@@ -184,9 +184,9 @@ public:
             segments_.reserve(segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
             if (extend) {
                 auto& back = segments_.back();
-                if (back.buf->size() != back.len) back.buf->resize(back.len);
-                if (value) back.buf->resize(back.len + extend, *value);
-                else back.buf->resize(back.len + extend);
+                if (back.buf->size() != back.len) back.buf->resize_uninit(back.len);
+                if (value) back.buf->resize_fill(back.len + extend, *value);
+                else back.buf->resize_uninit(back.len + extend);
                 back.len += extend;
                 size_ += extend;
             }
@@ -195,8 +195,8 @@ public:
                 const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
                 auto seg = std::make_shared<Segment>();
                 seg->reserve(segment_capacity(count, previous, growing, held));
-                if (value) seg->resize(count, *value);
-                else seg->resize(count);
+                if (value) seg->resize_fill(count, *value);
+                else seg->resize_uninit(count);
                 segments_.push_back(SegmentRef{std::move(seg), count});
                 size_ += count;
                 progress_beat();   // #2049: zero-filling 16 MiB of fresh pages is slow when the host is paging
@@ -209,7 +209,7 @@ public:
             if (size_ > n) {
                 const size_t new_len = segments_.back().size() - (size_ - n);
                 segments_.back().len = new_len;
-                if (!segments_.back().shared()) segments_.back().buf->resize(new_len);
+                if (!segments_.back().shared()) segments_.back().buf->resize_uninit(new_len);
             }
             size_ = n;
         }
@@ -287,17 +287,41 @@ public:
     }
 
 private:
-    // value-initializes only when asked (resize's explicit fill value): resize_for_overwrite leaves the bytes alone
-    template<class T> struct DefaultInit : std::allocator<T> {
-        template<class U> struct rebind { using other = DefaultInit<U>; };
-        DefaultInit() = default;
-        template<class U> DefaultInit(const DefaultInit<U>&) noexcept {}
-        T* allocate(size_t n) { return static_cast<T*>(conversation_buffer_detail::segment_alloc(n * sizeof(T))); }
-        void deallocate(T* p, size_t n) noexcept { conversation_buffer_detail::segment_free(p, n * sizeof(T)); }
-        template<class U> void construct(U* p) { ::new ((void*) p) U; }
-        template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
+    // Raw backing segment backed by SegmentPool / ::operator new. Unlike std::vector with a custom allocator,
+    // resize_uninit() is guaranteed O(1) with zero memset on MSVC STL so resize_for_overwrite() never touches warm pages.
+    class RawSegment {
+    public:
+        RawSegment() = default;
+        ~RawSegment() { if (data_) conversation_buffer_detail::segment_free(data_, cap_); }
+        RawSegment(const RawSegment&) = delete;
+        RawSegment& operator=(const RawSegment&) = delete;
+        uint8_t* data() noexcept { return data_; }
+        const uint8_t* data() const noexcept { return data_; }
+        size_t size() const noexcept { return size_; }
+        size_t capacity() const noexcept { return cap_; }
+        void reserve(size_t new_cap) {
+            if (new_cap <= cap_) return;
+            auto* p = static_cast<uint8_t*>(conversation_buffer_detail::segment_alloc(new_cap));
+            if (size_ && data_) std::memcpy(p, data_, size_);
+            if (data_) conversation_buffer_detail::segment_free(data_, cap_);
+            data_ = p;
+            cap_ = new_cap;
+        }
+        void resize_uninit(size_t n) {
+            if (n > cap_) reserve(n);
+            size_ = n;
+        }
+        void resize_fill(size_t n, uint8_t v) {
+            if (n > cap_) reserve(n);
+            if (n > size_) std::memset(data_ + size_, v, n - size_);
+            size_ = n;
+        }
+    private:
+        uint8_t* data_ = nullptr;
+        size_t size_ = 0;
+        size_t cap_ = 0;
     };
-    using Segment = std::vector<uint8_t, DefaultInit<uint8_t>>;
+    using Segment = RawSegment;
     struct SegmentRef {
         std::shared_ptr<Segment> buf;
         size_t len = 0;
@@ -312,7 +336,7 @@ private:
         auto copy = std::make_shared<Segment>();
         const size_t keep = segments_[idx].len;
         copy->reserve(keep);
-        copy->resize(keep);
+        copy->resize_uninit(keep);
         if (keep) std::memcpy(copy->data(), segments_[idx].buf->data(), keep);
         segments_[idx].buf = std::move(copy);
     }

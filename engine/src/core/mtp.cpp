@@ -1989,10 +1989,24 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
+        bool mtp_plan_fused = false;
+        int64_t mtp_blob_bytes = (int64_t) strata::kernels::cpu::BLOB;
+#if defined(STRATA_HAVE_Q4S)
+        if (q4s_experts_) mtp_blob_bytes = (int64_t) expert_blob_bytes_;
+        else
+#endif
+        if (native_experts_) mtp_blob_bytes = (int64_t) expert_layout_.bytes;
         if (use_ex_router_) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_topk_logits_ex(logits_, ids_, w_, (int) g.n_expert, (int) K, T,
-                                         static_cast<MoeNormMode>(eff_norm_mode_), eff_adaptive_tau_, eff_global_alpha_, cs);
+            if (g.n_expert == 256 && K == 16 && res_ident_ != nullptr && T >= 1 && T <= 16) {
+                route_and_plan_256x16_ex(logits_, ids_, w_, T, static_cast<MoeNormMode>(eff_norm_mode_),
+                                         eff_adaptive_tau_, eff_global_alpha_, res_ident_, experts_, nullptr,
+                                         (long long) mtp_blob_bytes, mtp_plan_, (long long) mtp_plan_capx_, cs);
+                mtp_plan_fused = true;
+            } else {
+                native_router_topk_logits_ex(logits_, ids_, w_, (int) g.n_expert, (int) K, T,
+                                             static_cast<MoeNormMode>(eff_norm_mode_), eff_adaptive_tau_, eff_global_alpha_, cs);
+            }
         } else if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
@@ -2023,9 +2037,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const int32_t* etok = hit_slot_;
         auto build_groups = [&](int64_t blob_bytes) {
             if (use_ex_router_) {
-                // resident_hits_plan safely skips adaptive-pruned entries (ids[i] < 0) with 0 OOB reads or wasted launches.
-                resident_hits_plan(ids_, (int) (T * K), (int) K, res_ident_, (int) g.n_expert, experts_, nullptr,
-                                   (long long) blob_bytes, mtp_plan_, (long long) mtp_plan_capx_, cs);
+                if (!mtp_plan_fused) {
+                    // resident_hits_plan safely skips adaptive-pruned entries (ids[i] < 0) with 0 OOB reads or wasted launches.
+                    resident_hits_plan(ids_, (int) (T * K), (int) K, res_ident_, (int) g.n_expert, experts_, nullptr,
+                                       (long long) blob_bytes, mtp_plan_, (long long) mtp_plan_capx_, cs);
+                }
                 const int64_t capx = mtp_plan_capx_;
                 const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
                 gn = mtp_plan_;
@@ -2200,7 +2216,11 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 }
 }  // namespace
 
+static_assert(strata::kernels::kQsaAttnMaxSlots < strata::core::kMtpGraphT,
+              "the drafter graph arrays must cover every window width the KQP switches allow");
+
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
+    if (T < 1 || T >= kMtpGraphT) { err = "mtp: prefill window out of range"; return false; }
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -2212,6 +2232,7 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
+    if (T < 1 || T >= kMtpGraphT) { err = "mtp: prefill window out of range"; return false; }
     if (prefill_dev_exec_[T]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
@@ -2219,6 +2240,7 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
+    if (T < 1 || T >= kMtpGraphT) { err = "mtp: round window out of range"; return false; }
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
     using namespace strata::kernels;
@@ -2264,6 +2286,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
+    if (j < 1 || j >= kMtpGraphT) { err = "mtp: step out of range"; return false; }
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
     using namespace strata::kernels;
@@ -2292,10 +2315,13 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
 
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
-    if (st_.kv_mode != 2 || upto <= 0) return;
+    if (st_.kv_mode != 2 || upto <= 0 || st_.host_cpu_base == nullptr) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
-    const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
+    const int64_t max_b = st_.host_cells > 0 ? st_.host_cells / s.page_size : st_.n_pages;
+    const int64_t b1 = std::min<int64_t>((upto + s.page_size - 1) / s.page_size, max_b);
+    const int64_t b0 = std::max<int64_t>(0, b1 - st_.n_slots);
+    if (b1 <= b0) return;
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
     cudaStreamSynchronize(cs_);
 }
@@ -3244,10 +3270,18 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 return false;
             }
         }
+        bool mtp_plan_fused = false;
         if (use_ex_router_) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_topk_logits_ex(logits_, ids_, w_, (int) g.n_expert, (int) K, T,
-                                         static_cast<MoeNormMode>(eff_norm_mode_), eff_adaptive_tau_, eff_global_alpha_, cs);
+            if (g.n_expert == 256 && K == 16 && res_ident_ != nullptr && T >= 1 && T <= 16) {
+                route_and_plan_256x16_ex(logits_, ids_, w_, T, static_cast<MoeNormMode>(eff_norm_mode_),
+                                         eff_adaptive_tau_, eff_global_alpha_, res_ident_, experts_, nullptr,
+                                         (long long) strata::kernels::cpu::BLOB, mtp_plan_, (long long) mtp_plan_capx_, cs);
+                mtp_plan_fused = true;
+            } else {
+                native_router_topk_logits_ex(logits_, ids_, w_, (int) g.n_expert, (int) K, T,
+                                             static_cast<MoeNormMode>(eff_norm_mode_), eff_adaptive_tau_, eff_global_alpha_, cs);
+            }
         } else if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
@@ -3273,8 +3307,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         const int32_t* edst = hit_dst_;
         const int32_t* etok = hit_slot_;
         if (use_ex_router_) {
-            resident_hits_plan(ids_, (int) (T * K), (int) K, res_ident_, (int) g.n_expert, experts_, nullptr,
-                               (long long) strata::kernels::cpu::BLOB, mtp_plan_, (long long) mtp_plan_capx_, cs);
+            if (!mtp_plan_fused) {
+                resident_hits_plan(ids_, (int) (T * K), (int) K, res_ident_, (int) g.n_expert, experts_, nullptr,
+                                   (long long) strata::kernels::cpu::BLOB, mtp_plan_, (long long) mtp_plan_capx_, cs);
+            }
             const int64_t capx = mtp_plan_capx_;
             const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
             gn = mtp_plan_;

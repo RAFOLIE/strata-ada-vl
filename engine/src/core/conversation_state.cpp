@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/sgf_state.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -74,11 +75,24 @@ bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) 
     return true;
 }
 
+bool is_sgf_session(const SessionState& ss) {
+    return strata::core::sgf_enabled() && ss.qsa_alloc > 0 && ss.qsa_states != nullptr &&
+           owned(ss, 0).sgf != nullptr;
+}
+
 bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t tokens,
                         ConversationStateSizes& z, std::string& error) {
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0 || tokens > (uint64_t) ss.max_cells || (z.gdn && !ss.gdn_state) ||
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
+    if (is_sgf_session(ss)) {
+        for (size_t j = 0; j < owned_qsa(ss); ++j) {
+            const auto* sgf = owned(ss, j).sgf;
+            if (!sgf || !sgf->dev_base || sgf->dev_bytes == 0)
+                return fail(error, "invalid SGF layer snapshot target");
+        }
+        return true;
+    }
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         const auto block = strata::kernels::qsa_real_shapes().idx_block;
@@ -95,6 +109,7 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
 // Hybrid Elastic VMM metadata fence: structural validation runs before kvg_ensure,
 // while every actual device read/write of idx_pooled must stay within mapped chunks.
 bool indexer_mapped(const SessionState& ss, const ModelGeometry& g, size_t tokens, std::string& error) {
+    if (is_sgf_session(ss)) return true;
     if (tokens == 0) return true;
     const uint64_t block = (uint64_t) strata::kernels::qsa_real_shapes().idx_block;
     size_t need_bytes = 0;
@@ -136,7 +151,8 @@ bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
     size_t ids = 0, images = 0;
     if (!product(ids, {c.ids.size(), sizeof(int32_t)}) ||
         !product(images, {c.imgs.size(), sizeof(ConversationImageKey)})) return false;
-    for (size_t n : {ids, images, c.gdn.size(), c.ple.size(), c.tails.size(), c.dead.size(), c.block_pos.size()})
+    for (size_t n : {ids, images, c.gdn.size(), c.ple.size(), c.tails.size(), c.dead.size(), c.block_pos.size(),
+                     c.sgf.bytes()})
         if (!add(total, n)) return false;
     return true;
 }
@@ -191,6 +207,12 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
+    if (is_sgf_session(ss)) {
+        if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
+            !c.sgf.valid() || c.sgf.layers.size() != layers || !image_keys(c.imgs, c.ids.size()))
+            return fail(error, "invalid SGF checkpoint running-state payload");
+        return true;
+    }
     if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
         c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
         c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
@@ -346,12 +368,17 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     if (!prepare_deferred(&ss, nullptr, error)) return false;
     const size_t layers = owned_qsa(ss);
+    const bool sgf_mode = is_sgf_session(ss);
     static const bool atr = std::getenv("STRATA_PARK_TRACE") != nullptr;
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
     const auto r0 = std::chrono::steady_clock::now();
     const long rf0 = atr ? conversation_trace::thread_minflt() : 0;
     c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
-    c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
+    if (sgf_mode) {
+        c.tails.clear(); c.dead.clear(); c.block_pos.clear();
+    } else {
+        c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
+    }
     if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB at %p (%s)\n", ready ? "ready" : "fresh",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
         conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
@@ -427,6 +454,13 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
+        if (sgf_mode) {
+            if (!copy(c.ple.data(), ss.ple_hist, c.ple.size(), error)) return false;
+            if (!sgf_snapshot_all_layers(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc, c.sgf, nullptr))
+                return fail(error, "SGF snapshot failed");
+            c.sgf.logical_pos = (int64_t) c.ids.size();
+            return true;
+        }
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
         if (ckpt_gather_on()) {
             const int r = ckpt_gather_small(c, ss, z, layers, error);
@@ -489,14 +523,19 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
     }
     if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
-    for (size_t j = 0; j < owned_qsa(ss); ++j) {
-        const auto& st = owned(ss, j);
-        if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error) ||
-            !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error) ||
-            !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
-        if (!c.ids.empty()) {
-            const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+    if (is_sgf_session(ss)) {
+        if (!sgf_restore_all_layers(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc, c.sgf, nullptr))
+            return fail(error, "SGF restore failed");
+    } else {
+        for (size_t j = 0; j < owned_qsa(ss); ++j) {
+            const auto& st = owned(ss, j);
+            if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error) ||
+                !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error) ||
+                !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
+            if (!c.ids.empty()) {
+                const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            }
         }
     }
     const size_t tokens = c.ids.size();
@@ -522,14 +561,32 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
     if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
-    for (size_t j = 0; j < owned_qsa(from); ++j) {
-        const auto& a = owned(from, j);
-        const auto& b = owned(to, j);
-        if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
-            !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
-        if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
-            const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+    if (is_sgf_session(from)) {
+        if (!is_sgf_session(to)) return fail(error, "direct copy between SGF and non-SGF sessions");
+        for (size_t j = 0; j < owned_qsa(from); ++j) {
+            const auto* a = owned(from, j).sgf;
+            auto* b = owned(to, j).sgf;
+            if (!a || !b || !a->dev_base || !b->dev_base || a->dev_bytes == 0 || a->dev_bytes != b->dev_bytes)
+                return fail(error, "direct copy SGF state mismatch");
+            if (!acopy(b->dev_base, a->dev_base, static_cast<size_t>(a->dev_bytes))) return false;
+            b->host_n_anchor = a->host_n_anchor;
+            b->host_n_gist = a->host_n_gist;
+            b->host_n_recalled = a->host_n_recalled;
+            b->host_n_window = a->host_n_window;
+            b->host_total_seen = a->host_total_seen;
+            b->host_merges = a->host_merges;
+            b->host_absorbs = a->host_absorbs;
+        }
+    } else {
+        for (size_t j = 0; j < owned_qsa(from); ++j) {
+            const auto& a = owned(from, j);
+            const auto& b = owned(to, j);
+            if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
+                !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
+            if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
+                const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+                if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            }
         }
     }
     const size_t tokens = ids.size();
@@ -557,6 +614,15 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     for (const auto& c : view.checkpoints)
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
+    if (is_sgf_session(ss)) {
+        const size_t sgf_b = sgf_snapshot_estimate_bytes(ss.qsa_states + ss.qsa_ord0, ss.qsa_alloc);
+        if (!sgf_b || !add(bytes, sgf_b)) return fail(error, "SGF snapshot byte count overflow");
+        if (draft) {
+            const size_t dn = conversation_kv_bytes(*draft, g, upto, false);
+            if (!dn || !add(bytes, dn)) return fail(error, "invalid or overflowing SGF draft K/V byte estimate");
+        }
+        return true;
+    }
     for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
         const auto& st = i == qsa ? *draft : owned(ss, (size_t) i);
         const size_t n = conversation_kv_bytes(st, g, upto, i != qsa);
@@ -580,7 +646,7 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
                                          size_t* already_resident) {
     if (already_resident) *already_resident = 0;
     if (!conversation_snapshot_bytes(view, ss, g, draft, bytes, error)) return false;
-    if (reuse.kv.empty()) return true;
+    if (is_sgf_session(ss) || reuse.kv.empty()) return true;
     const size_t layers = owned_qsa(ss) + (draft ? 1 : 0);
     if (reuse.kv.size() != layers || reuse.unchanged_tokens < 0 ||
         reuse.unchanged_tokens > reuse.captured_tokens || reuse.unchanged_tokens > int64_t(view.ids.size()))
@@ -661,9 +727,10 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         }
     const auto p2 = now();
     const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
-    captured.kv = std::move(reuse.kv);
+    const bool sgf_mode = is_sgf_session(ss);
+    captured.kv = sgf_mode ? std::vector<ConversationKv>{} : std::move(reuse.kv);
     const size_t layers = owned_qsa(ss);
-    captured.kv.resize(layers + (draft ? 1 : 0));
+    captured.kv.resize(sgf_mode ? (draft ? 1u : 0u) : (layers + (draft ? 1 : 0)));
     // STRATA_PARK_VRAM_MIB: the retained layers' tokens go now (joined above, so no wait): held past the launch below,
     // their replacement would join the copy just launched
     for (auto& k : captured.kv) k.pending.reset();
@@ -680,6 +747,12 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     if (!live_saved) return false;
     const auto p3 = now();
     const int64_t upto = (int64_t) view.ids.size();
+    if (sgf_mode) {
+        if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error, 0, reused_bytes))
+            return false;
+        image = std::move(captured);
+        return true;
+    }
     // STRATA_PARK_ASYNC / STRATA_PARK_VRAM_MIB: size the VRAM stage by device-resident bytes only.
     // Under streamed KV (kv_mode != 0), parts 0..3 live in st.host.* and are never staged in VRAM;
     // only part 4 (idx_pooled, or 0 for the draft layer) is device-resident, avoiding ~9x VRAM over-reservation.
@@ -836,8 +909,15 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 #endif
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss);
-    if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
     const int64_t upto = (int64_t) image.live.ids.size();
+    if (is_sgf_session(ss)) {
+        if (!image.live.sgf.valid() || image.live.sgf.layers.size() != layers)
+            return fail(error, "invalid SGF snapshot payload");
+        if (image.kv.size() != (draft ? 1u : 0u))
+            return fail(error, "invalid SGF draft K/V layer count");
+        return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
+    }
+    if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_validate(image.kv[j], owned(ss, j), g, upto, true, error)) return false;
     return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
@@ -853,7 +933,7 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
     plan = {};
     // The background park join reports a failed copy only in the log.  Do not
     // destructively exchange an image that could have been filled that way.
-    if (!block_bytes || incoming.pending || incoming.live_pending || !incoming.stage_images.empty() ||
+    if (is_sgf_session(ss) || !block_bytes || incoming.pending || incoming.live_pending || !incoming.stage_images.empty() ||
         std::getenv("STRATA_PARK_ASYNC") || std::getenv("STRATA_CKPT_ASYNC") ||
         std::getenv("STRATA_SNAPSHOT_VERIFY") || std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") ||
         std::getenv("STRATA_CKPT_REREAD") || incoming.live.dev_tag) return false;
@@ -977,6 +1057,11 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
         !indexer_mapped(ss, g, image.live.ids.size(), error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
+    if (is_sgf_session(ss)) {
+        if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
+            !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+        return ConversationRestore::restored;
+    }
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
             return ConversationRestore::transfer_failed;
@@ -1066,6 +1151,11 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         }
     }
     if (!sync(error)) return ConversationRestore::transfer_failed;
+    if (is_sgf_session(ss)) {
+        if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
+            return ConversationRestore::transfer_failed;
+        return ConversationRestore::restored;
+    }
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;

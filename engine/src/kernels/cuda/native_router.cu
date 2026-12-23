@@ -428,6 +428,251 @@ void native_router_topk_logits_ex(const float* logits, int32_t* ids, float* weig
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+namespace {
+// Strata v12 T05: Single-launch fused 256x16 extended router + resident_hits_plan.
+// Zero local memory / zero stack spill: top-16 selection keeps 8 floats/lane in registers,
+// compacts active resident hits (skipping adaptive-pruned ids=-1 and non-resident misses)
+// via warp ballots before grouping, and writes bit-exact ids, weights, and plan buffers.
+template <int MAX_TOK>
+__launch_bounds__(MAX_TOK * 32, 1)
+__global__ void route_and_plan_256x16_ex_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+    int n_tok, int mode, float adaptive_tau, float global_alpha,
+    const int32_t* __restrict__ res, const uint8_t* cache_base,
+    const unsigned long long* slot_off, long long blob,
+    int32_t* __restrict__ pl, long long capx) {
+    constexpr int MAX_ENT = MAX_TOK * 16;
+    constexpr int MAX_WARPS = (MAX_ENT + 31) / 32;
+    __shared__ int32_t s_res_eid[MAX_ENT];
+    __shared__ int32_t s_res_slot[MAX_ENT];
+    __shared__ int32_t s_hit_tid[MAX_ENT];
+    __shared__ int32_t s_hit_eid[MAX_ENT];
+    __shared__ int32_t s_hit_slot[MAX_ENT];
+    __shared__ int32_t s_excl[MAX_ENT];
+    __shared__ int32_t s_wsum[MAX_WARPS];
+
+    const int lane = threadIdx.x;
+    const int tk = threadIdx.y;
+    const int tid = tk * 32 + lane;
+
+    // Phase 1: Exact 256->16 routing (bit-identical to route_topk_logits_ex<256, 16>).
+    if (tk < n_tok) {
+        const float* tk_logits = logits + (size_t) tk * 256;
+        int32_t* tk_ids = ids + (size_t) tk * 16;
+        float* tk_weights = weights + (size_t) tk * 16;
+        float values[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            values[i] = tk_logits[lane + i * 32];
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float sel_logit = -FLT_MAX;
+        float top0_logit = -FLT_MAX;
+        int32_t sel_id = -1;
+#pragma unroll 1
+        for (int rank = 0; rank < 16; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < 8; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if (rank == 0) top0_logit = best;
+            if ((expert & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (lane + i * 32 == expert) values[i] = -INFINITY;
+                }
+            }
+            if (rank == lane) { sel_logit = best; sel_id = expert; }
+        }
+        const float w_raw = (lane < 16) ? expf(sel_logit - top0_logit) : 0.0f;
+        const float denom8 = max(warp_sum((lane < 8) ? w_raw : 0.0f), 6.103515625e-5f);
+        bool pruned = false;
+        if (adaptive_tau > 0.0f && lane >= 8 && lane < 16) {
+            const float rel = w_raw / denom8;
+            if (rel < adaptive_tau) pruned = true;
+        }
+        const float w_eff = pruned ? 0.0f : w_raw;
+        float w_out = 0.0f;
+        if (mode == static_cast<int>(MoeNormMode::TokenAlpha)) {
+            w_out = (lane < 16) ? (w_eff / denom8) : 0.0f;
+        } else {
+            const float denom_k = max(warp_sum(w_eff), 6.103515625e-5f);
+            w_out = (lane < 16) ? (w_eff / denom_k) : 0.0f;
+            if (mode == static_cast<int>(MoeNormMode::GlobalAlpha)) w_out *= global_alpha;
+        }
+        if (lane < 16) {
+            const int32_t out_eid = pruned ? -1 : sel_id;
+            tk_ids[lane] = out_eid;
+            tk_weights[lane] = pruned ? 0.0f : w_out;
+            const int32_t slot = (out_eid >= 0 && out_eid < 256) ? res[out_eid] : -1;
+            s_res_eid[tk * 16 + lane] = (slot >= 0) ? out_eid : -1;
+            s_res_slot[tk * 16 + lane] = slot;
+        }
+    }
+    __syncthreads();
+
+    // Phase 2a: Compact resident active hits (eliminating pruned -1 slots and non-resident misses)
+    // in strictly ascending flat-entry order so grouping matches resident_hits_plan bit-for-bit.
+    const int n = n_tok * 16;
+    const int n_warps = (n + 31) >> 5;
+    const int warp = tid >> 5;
+    const bool is_hit = (tid < n) && (s_res_eid[tid] >= 0);
+    unsigned hit_mask = 0u;
+    if (warp < n_warps) {
+        hit_mask = __ballot_sync(0xffffffffu, is_hit);
+        if (lane == 0) s_wsum[warp] = __popc(hit_mask);
+    }
+    __syncthreads();
+
+    int n_hits = 0;
+    int warp_base = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WARPS; ++w) {
+        if (w < n_warps) {
+            if (w < warp) warp_base += s_wsum[w];
+            n_hits += s_wsum[w];
+        }
+    }
+    if (is_hit) {
+        const int c = warp_base + __popc(hit_mask & ((1u << lane) - 1u));
+        s_hit_tid[c] = tid;
+        s_hit_eid[c] = s_res_eid[tid];
+        s_hit_slot[c] = s_res_slot[tid];
+    }
+    __syncthreads();
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    if (n_hits == 0) {
+        if (tid == 0) {
+            start[0] = 0;
+            start2[0] = 0;
+            counts[0] = 0;
+            counts[1] = 0;
+            counts[2] = 0;
+        }
+        return;
+    }
+
+    // Phase 2b: Group compacted resident hits in first-occurrence order.
+    const int hit_warps = (n_hits + 31) >> 5;
+    int first_c = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    const bool active_c = (tid < n_hits);
+    if (active_c) {
+        const int32_t my_eid = s_hit_eid[tid];
+        for (int j = 0; j < n_hits; ++j) {
+            if (s_hit_eid[j] == my_eid) {
+                if (j < first_c) first_c = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool is_first = active_c && (first_c == tid);
+    const int my_cnt = is_first ? count_same : 0;
+    const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+
+    if (warp < hit_warps) {
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[warp] = pref;
+    }
+    __syncthreads();
+
+    if (is_first) {
+        int tot = s_excl[tid];
+#pragma unroll
+        for (int w = 0; w < MAX_WARPS; ++w) {
+            if (w < warp) tot += s_wsum[w];
+        }
+        const int grp_idx = tot & 0xffff;
+        const int ent_start = tot >> 16;
+        const int32_t slot = s_hit_slot[tid];
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    if (active_c) {
+        const int fc_warp = first_c >> 5;
+        int fc_tot = s_excl[first_c];
+#pragma unroll
+        for (int w = 0; w < MAX_WARPS; ++w) {
+            if (w < fc_warp) fc_tot += s_wsum[w];
+        }
+        const int out_idx = (fc_tot >> 16) + rank_in_group;
+        const int flat_tid = s_hit_tid[tid];
+        dst[out_idx] = flat_tid;
+        tok[out_idx] = flat_tid >> 4;
+    }
+    if (tid == 0) {
+        int tot = 0;
+#pragma unroll
+        for (int w = 0; w < MAX_WARPS; ++w) {
+            if (w < hit_warps) tot += s_wsum[w];
+        }
+        const int groups = tot & 0xffff;
+        const int entries = tot >> 16;
+        start[groups] = entries;
+        start2[0] = entries;
+        counts[0] = groups;
+        counts[1] = entries;
+        counts[2] = 0;
+    }
+}
+}  // namespace
+
+void route_and_plan_256x16_ex(const float* logits, int32_t* ids, float* weights, int n_tok,
+                              MoeNormMode mode, float adaptive_tau, float global_alpha,
+                              const int32_t* res_layer, const uint8_t* cache_base,
+                              const unsigned long long* slot_off, long long blob,
+                              int32_t* pl, long long capx, void* stream) {
+    if (!stream || n_tok < 1 || n_tok > 16 || !res_layer || !pl ||
+        !valid(logits, (size_t) n_tok * 256 * 4) ||
+        !valid(ids, (size_t) n_tok * 16 * 4) ||
+        !valid(weights, (size_t) n_tok * 16 * 4))
+        throw std::invalid_argument("route_and_plan_256x16_ex: requires stream, n_tok in 1..16, and aligned buffers");
+    auto s = static_cast<cudaStream_t>(stream);
+    if (n_tok == 1) {
+        route_and_plan_256x16_ex_kernel<1><<<1, dim3(32, 1), 0, s>>>(
+            logits, ids, weights, n_tok, static_cast<int>(mode), adaptive_tau, global_alpha,
+            res_layer, cache_base, slot_off, blob, pl, capx);
+    } else if (n_tok <= 4) {
+        route_and_plan_256x16_ex_kernel<4><<<1, dim3(32, n_tok), 0, s>>>(
+            logits, ids, weights, n_tok, static_cast<int>(mode), adaptive_tau, global_alpha,
+            res_layer, cache_base, slot_off, blob, pl, capx);
+    } else if (n_tok <= 8) {
+        route_and_plan_256x16_ex_kernel<8><<<1, dim3(32, n_tok), 0, s>>>(
+            logits, ids, weights, n_tok, static_cast<int>(mode), adaptive_tau, global_alpha,
+            res_layer, cache_base, slot_off, blob, pl, capx);
+    } else {
+        route_and_plan_256x16_ex_kernel<16><<<1, dim3(32, n_tok), 0, s>>>(
+            logits, ids, weights, n_tok, static_cast<int>(mode), adaptive_tau, global_alpha,
+            res_layer, cache_base, slot_off, blob, pl, capx);
+    }
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
 // STRATA_ROUTE_RESIDENT (EXPERIMENTAL, opt-in, changes the output): residency-biased routing for 512 x 10.
 // After the top-10: for the ranks lo..hi a non-resident expert is replaced by the best resident expert not already
 // picked when its logit is within `margin` of the replaced one; the weights are then the softmax of the selected

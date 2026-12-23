@@ -1,10 +1,45 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v9 / `0.1.78-rtx4090-ada-v9`, Engine dev `v11` `8900537b7`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **runtime MoE `Top-K 8->16 + token_alpha` adaptive routing**, **opt-in experimental/WIP 1M fixed-VRAM GPU-Native SGF (`--kv-mode sgf`, unfinished — requires companion SGF tooling)**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
+> **Pure C++/CUDA Engine Repository** (v10 / `0.1.78-rtx4090-ada-v10`, Engine dev `v12` `d39a0a690`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **fused `k=16 + token_alpha` adaptive routing & doorbell compaction**, **1M fixed-VRAM GPU-Native SGF (`--kv-mode sgf --sgf-preset agent --sgf-orbital on --sgfq on`) with `40K` lossless coding anchor, sparse rollback snapshots, anchor overlap dedup, and 3-layer `{2,5,8}` AVX2 SGFq semantic recall**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
 
 ---
 
-## What's New in v9 (`v0.1.78-rtx4090-ada-v9` · Engine `v11` `8900537b7` · Adaptive Top-K 16 `token_alpha` & Experimental 1M SGF WIP)
+## What's New in v10 (`v0.1.78-rtx4090-ada-v10` · Engine `v12` `d39a0a690` · 1M SGF Agent + 3-Layer AVX2 SGFq, Fused `k=16` Router & 5-Domain Formal Verification)
+
+`v10` (`d39a0a690`, 39 pure `engine/` files over `v9 8900537b7`, `+4,381 / -252` lines) preserves **100% 0-ULP default compatibility** on `--kv-mode elastic --expert-topk 8 --moe-norm-mode stock` (`248,320` FP32 logits **`0` bit diffs**) and `--sgfq off` (**`0` bit diffs** vs omitted) while maturing GPU-Native 1M SGF (`--kv-mode sgf`) from experimental WIP to a formally verified 1M coding/long-context engine alongside `sm_89` fused `k=16` MTP speedups:
+
+1. **Fused `k=16` MTP Router, Doorbell Empty-Slot Compaction & Lookup Window Masking:**
+   - Wires fused `route_and_plan_256x16_ex` into `MtpDrafter` (`route_and_plan_16_test`: `3,024/3,024` 0-ULP checks), skips `id < 0` empty tail slots in `doorbell_publish_{res,value}_kernel` (`doorbell_compact_test`: `4/4`), and restricts CUDA Graph lookup window capture to `{1, 2, 3, 4, 5, 8, 12}` (`lookup_size_mask_test`: `6/6`) eliminating unused `T=16` capture overhead.
+   - 5-round ABBA on adaptive `k=16` (`token_alpha`, `tau=0.08`): **`+1.30%` `dec4k` (`274.56 -> 278.14 tok/s`)** and **`+0.60%` `dec32k` (`253.47 -> 254.98 tok/s`)**, with `128/128` exact MTP parity.
+
+2. **1M SGF `agent` Preset (`40K` Lossless Anchor), Sparse Snapshots & Multi-Turn Anchor Overlap Dedup (`Suite C 6/6`):**
+   - Adds `--sgf-preset agent` (`53,504` fixed INT8 slots = `579.81 MiB` VRAM, `0.0 MiB` Host KV PCIe: `40,960` lossless `[anchor]` protecting large system prompts / tool schemas / core repo files + `8,192` lossless `[window]` + `2,048` `[gist]` + `2,048` `[recalled]`) plus sparse SGF conversation snapshots & rollback telemetry baseline reset (**`120/120`** logged turns with **`0`** negative deltas).
+   - Caps rehydration anchor scan at `kSgfRehydrateSinkCap = 512` (cutting single-query rehydration prefill latency by `64%–71%`), deduplicates active `[recalled]` overlaps and cross-turn superseded anchor definitions inside `[512, n_anchor)` using NaN-safe finite `-80.0f` bias (`sgf_mask_anchor_ranges_kernel`), adds PascalCase type-annotation graph edges (`-> Type` / `: Type`) and `512`-token decode-drift window guard — achieving **`6/6` (100%)** on multi-turn cross-file Python/C++20 refactoring (`Suite C`, **`140.5–164.8 tok/s`**).
+
+3. **3-Layer `{2,5,8}` 6-Index AVX2/FMA SGFq (`--sgfq on`) & Smooth Sublinear `128K–1M` Bias:**
+   - Adds host-side normalized-BBox 6-index AVX2/FMA semantic retrieval with Cauchy-Schwarz branch-and-bound and a resident 5-thread fanout pool (`sgfq_index_test`: `8/8`, `1M` total host RAM **`78.00 MiB <= 256 MiB`**, parallel aggregation median **`1.882 ms <= 2.0 ms`**, AVX2 vs scalar max diff **`2.98e-7`**), causal multi-span rehydration packing, and query format-word anti-hijack (`sgf_orbital_test`: `10/10`).
+   - Replaces the former `225K` hard bias cliff with smooth per-slot sublinear gist damping (`mass > 40`, `beta = 0.05`, preserving `Suite C` bit-exact for `mean_m <= 28`) and smooth sublinear recall bias (`knee = 64`, `alpha = 0.35`, `max = 0.80`) — eliminating safety refusals on `agent + sgfq` (**`0` refusals** across all 22 `128K–1M` tasks) and lifting `wide + sgfq` `1M` recall to **`4/4` (100%)**.
+
+4. **5-Domain Bounded Formal Verification & Live RTX 4090 `sm_89` PTX Differential Audit (`0` Kernel Defects):**
+   - Independently audited all 5 SGF correctness domains (`75.39M` 5-region ring-buffer mappings `0 OOB/aliasing`, SMEM tile/bitonic barrier epochs, `frame_pos` monotonicity, 64-way Split-K softmax, dual-KV-head `SgfAnchorMaskRanges` bounds with `0.0e0` GPU error, and `2,169`-point sublinear bias grid with max GPU diff `2.861e-6` / `5.960e-8`, `0` NaN/Inf).
+
+### Verified v10 (`v12 d39a0a690`) Single-Binary Gate Results (RTX 4090 `sm_89`, `UD-Q8_K_XL` + BF16 PLE, `1M` Context)
+
+| Configuration (Same Archived Binary `d39a0a690`, Isolated Spill Dir) | `128K` (7q) | `256K` (7q) | `512K` (4q) | `1M` (4q) | Suite B (22q) | Safety Refusals | Suite C Refactor (6q) | ZH Paraphrase (4q) | Median Decode (`128K–1M`) | Median Query Prefill |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| v9 / T07 `wide + sgfq` (baseline) | `3/7` | `4/7` | `3/4` | `2/4` | `12/22` | — | — | `4/4` | — | `860 ms` |
+| **v10 `wide + sgfq` (`d39a0a690`)** | **`6/7`** | **`6/7`** | **`2/4`** | **`4/4` (100%)** | **`18/22`** | `1` | — | **`4/4`** (`rollback_clean`) | **`169.3 tok/s`** | **`741.0 ms`** |
+| **v10 `agent + sgfq` (`d39a0a690`)** | **`7/7` (100%)** | **`7/7` (100%)** | **`3/4`** (`zh_config` PASS) | **`2/4`** | **`19/22`** | **`0`** | **`6/6` (100%, `140.5–164.8 t/s`)** | **`4/4`** (`rollback_clean`) | **`139.8 tok/s`** | **`1,219.5 ms`** |
+
+- **Hard Safety & Fidelity Gates (`d39a0a690`, `STRATA_BUILD_TESTS=OFF`):** `6/6` unit tests PASS · `cuobjdump` **`38/38` SGF kernels `0 B STACK / 0 B LOCAL`** · `compute-sanitizer --tool memcheck` **`0 errors`** · `Elastic k=8` & `--sgfq off` **`0 bit_diffs` (`0-ULP`)** · `120/120` non-negative SGF telemetry · Peak VRAM `<= 22.8 GiB` (`>= 627 MiB` free on 24 GiB RTX 4090) · Binary size **`42.36 MiB` (`44,419,584 B`)**.
+
+> **Recommended Mode Selection (v10 / Engine `v12 d39a0a690`):**
+> - **Default Exact 1M (`--kv-mode elastic`, `k=8` 0-ULP or `k=16 + token_alpha + tau=0.08`):** Best for short/medium conversations (`<= 32K`) and strict verbatim full-document inspection.
+> - **Long-Context Coding & Documents `50K–1M` (`--kv-mode sgf --sgf-preset agent --sgf-orbital on --sgfq on --vram-reserve-mib 640` [+ optional `k=16` adaptive `0.08`]):** Fixed `580 MiB` KV VRAM (`0 MiB` Host KV PCIe), `40K` lossless prefix anchor + `8K` lossless window, **`6/6` multi-turn cross-file refactor**, **`14/14` at `128K–256K`**, **`4/4` Chinese semantic paraphrase**, and **`~140–165 tok/s`** decode up to `1M`.
+
+---
+
+## Earlier Highlights (v9: `v0.1.78-rtx4090-ada-v9` · Engine `v11` `8900537b7` · Adaptive Top-K 16 `token_alpha` & Initial 1M SGF)
 
 `v9` (`8900537b7`, 33 pure `engine/` files over `v8 a13774f26`, `+9,423 / -320` lines) preserves **100% 0-ULP default compatibility** on `--kv-mode elastic --expert-topk 8 --moe-norm-mode stock` (`7/7` `248,320` FP32 logits `0` bit diffs / `KL=0`, `5,861` boot expert slots, **0 slot loss**) while introducing two runtime-selectable architectural leaps designed to synergize on a 24 GiB RTX 4090:
 

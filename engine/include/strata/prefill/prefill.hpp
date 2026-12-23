@@ -240,6 +240,14 @@ public:
     /// `[prefix | record]` spans (attending only to `[anchor]` + causal intra-span tokens), writes ONLY
     /// record tokens' pre-RoPE K/V into `[recalled]`, and finalizes `[recalled]` + `[window]` `frame_pos`.
     bool run_sgf_rehydrate(const std::vector<SgfRehydrateSpan>& spans, std::string& err, int* out_recalled_tokens = nullptr);
+
+    /// T07/T16 SGFq: non-mutating query probe over a short query token slice to extract pre-RoPE GQA-averaged Q
+    /// vectors at representative QSA layers {2, 5, 8} (`out_q_mean_3x2x256` = 6 x 256 floats).
+    bool probe_sgfq_queries(const int32_t* query_tokens, int64_t query_len, float* out_q_mean_3x2x256, std::string& err);
+
+    /// T07/T16 SGFq: optional host callback receiving pre-RoPE RMSNormed K `[n_tokens, 2, 256]` at QSA layers {2, 5, 8}
+    /// (slot 0 = QSA layer 2, slot 1 = QSA layer 5, slot 2 = QSA layer 8). Null when `--sgfq off` (zero overhead).
+    std::function<void(int layer_slot, int64_t pos0, int64_t n_tokens, const float* k_host_nx2x256)> on_sgfq_keys;
     /// SYCL: run eligible neighboring chunks together within this request's checkpoint bounds.
     bool run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
                            int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,

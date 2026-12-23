@@ -1539,6 +1539,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         auto sgf = std::make_unique<SgfLayerState>();
         const uint64_t carved = strata::kernels::sgf_field_carve(
             lay, fb, st.cos_tab, st.sin_tab, strata::kernels::kSgfMaxFramePos, sgf->dev);
+        sgf->dev_base = fb;
+        sgf->dev_bytes = fbytes;
         sgf->vram_bytes = carved + (share_rope == nullptr ? rope_half * 2ull : 0ull);
         strata::kernels::sgf_field_zero(sgf->dev, scfg.gamma, nullptr);
         sgf->reset_host_shadow();
@@ -1767,10 +1769,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
     st.host_cells = 0;
-    const bool sgf_ring_no_host = sgf_enabled() && ring_cells > 0 && p.mode == 2;
-    if (!sgf_ring_no_host && p.mode != 0 && host_start > 0 && host_start < max_cells && st.kv_int8) {
-        if (!qsa_grow_host(st, g, host_start)) return 0;
-    } else if (!sgf_ring_no_host && p.mode != 0) {
+    const int64_t eff_host_start =
+        (sgf_enabled() && ring_cells > 0 && p.mode == 2 && st.kv_int8 && host_start == 0)
+            ? std::min<int64_t>(max_cells, std::max<int64_t>(ring_cells, 65536))
+            : host_start;
+    if (p.mode != 0 && eff_host_start > 0 && eff_host_start < max_cells && st.kv_int8) {
+        if (!qsa_grow_host(st, g, eff_host_start)) return 0;
+    } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;

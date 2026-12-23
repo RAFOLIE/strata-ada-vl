@@ -556,9 +556,12 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     int any_miss = 0;
     if ((int) threadIdx.x < k) {
         const int32_t id = ids[threadIdx.x];
-        ids_out[threadIdx.x] = id;
-        // Adaptive-pruned tail entries (id < 0) are no-op skips, NOT misses.
-        if (id >= 0 && (d_res == nullptr || id >= n_expert || d_res[id] < 0)) any_miss = 1;
+        if (id < 0) {
+            ids_out[threadIdx.x] = -1;
+        } else {
+            ids_out[threadIdx.x] = id;
+            if (d_res == nullptr || id >= n_expert || d_res[id] < 0) any_miss = 1;
+        }
     }
     if (__syncthreads_or(any_miss)) {
         if ((n & 3) == 0 && ((((uintptr_t) x) | ((uintptr_t) x_out)) & 15u) == 0) {
@@ -586,7 +589,16 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
                                               const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                               float* w_out, uint32_t* seq, uint32_t value) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-    if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
+    if ((int) threadIdx.x < k) {
+        const int32_t id = ids[threadIdx.x];
+        if (id < 0) {
+            ids_out[threadIdx.x] = -1;
+            w_out[threadIdx.x] = 0.0f;
+        } else {
+            ids_out[threadIdx.x] = id;
+            w_out[threadIdx.x] = w[threadIdx.x];
+        }
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {

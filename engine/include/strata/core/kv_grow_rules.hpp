@@ -216,10 +216,11 @@ class HybridKvPolicy {
 public:
     static constexpr int kNumTiers = 7;
     static constexpr int64_t kTierCells[kNumTiers] = {16384, 32768, 65536, 131072, 262144, 524288, 1048576};
-    // Desired VRAM KV hot window per tier (before clamping by config.max_vram_cells):
-    //   16K->16K, 32K->32K, 64K->64K, 128K->128K, 256K->256K (clamped to 128K default / 256K A/B),
-    //   512K->64K (auto-tighten), 1M->32K (auto-tighten to defend ~5,300 expert slots).
-    static constexpr int64_t kTierVramWanted[kNumTiers] = {16384, 32768, 65536, 131072, 262144, 65536, 32768};
+    // Progressive 4-tier VRAM KV hot window (4,096 -> 8,192 -> 16,384 -> 32,768 slots; Strata v12 T05):
+    //   16K->16K (4,096 slots), 32K/64K->32K (8,192 slots), 128K/256K->64K (16,384 slots),
+    //   512K->128K (32,768 slots, clamped by max_vram_cells), 1M->32K (8,192 slots to defend ~5,300 expert slots).
+    // Preserves +205 Q8 expert slots across 64K-128K coding contexts while maintaining >99% QSA Top-2048 VRAM hit rate.
+    static constexpr int64_t kTierVramWanted[kNumTiers] = {16384, 32768, 32768, 65536, 65536, 131072, 32768};
 
     explicit HybridKvPolicy(const HybridKvConfig& cfg = {}) : cfg_(cfg) {}
     const HybridKvConfig& config() const { return cfg_; }

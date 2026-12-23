@@ -148,19 +148,23 @@ int main() {
     // sm_89 (Ada): the native path on a 24 GiB RTX 4090 uses the adaptive PCIe tier.
     {
         unset("STRATA_SM89_PERF");
-        const size_t ada = 35 + (q4 && arch ? 1 : 0);
+        const size_t ada = 37 + (q4 && arch ? 1 : 0);
         const auto t = nv_default_env(8, 9, false);
         CHECK(t.size() == ada && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
         CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
+        CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_NT") && *find(t, "STRATA_PREFILL_CPU_SHARE_NT") == "32");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
+        CHECK(find(t, "STRATA_CKPT_ASYNC") && *find(t, "STRATA_CKPT_ASYNC") == "1");
+        CHECK(find(t, "STRATA_CKPT_GATHER") && *find(t, "STRATA_CKPT_GATHER") == "1");
         CHECK(find(t, "STRATA_PF_FUSED_KQ") && *find(t, "STRATA_PF_FUSED_KQ") == "1");
         CHECK(!find(t, "STRATA_L2_PF"));    // #6431: opt-in on sm_89
         CHECK((find(t, "STRATA_QFUSE") != nullptr) == (q4 && arch));    // #6583: opt-in outside STRATA_Q4_ARCH=1 q4_lite on sm_89
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t12 = nv_default_env(8, 9, false, 12ull << 30);
-        CHECK(t12.size() == ada + 1 && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(t12.size() == ada + 2 && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(find(t12, "STRATA_PCIE_MIN1") && *find(t12, "STRATA_PCIE_MIN1") == "1");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
 #if defined(_WIN32)
@@ -170,7 +174,7 @@ int main() {
 #endif
         CHECK((find(t24, "STRATA_NATIVE_BF16_GPU") != nullptr) == gpu_bf16);
         CHECK(!find(t12, "STRATA_NATIVE_BF16_GPU"));
-        CHECK(t24.size() == ada + 1 + gpu_bf16 && find(t24, "STRATA_ADAPT_FETCH") && *find(t24, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(t24.size() == ada + 2 + gpu_bf16 && find(t24, "STRATA_ADAPT_FETCH") && *find(t24, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t24, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t48 = nv_default_env(8, 9, false, 48ull << 30);
         CHECK(find(t48, "STRATA_VERIFY_DEVICE_HITS") && *find(t48, "STRATA_VERIFY_DEVICE_HITS") == "1");

@@ -17,6 +17,7 @@ namespace strata::kernels {
 enum class SgfPreset : int {
     Compact = 0,  // 5,888 slots: [512 | 2048 | 1024 | 256 | 2048]
     Wide = 1,     // 8,448 slots: [1024 | 2048 | 1024 | 256 | 4096]
+    Agent = 2,    // 53,504 slots: [40960 | 2048 | 2048 | 256 | 8192]
 };
 
 enum class SgfDtype : int {
@@ -28,11 +29,26 @@ inline constexpr int kSgfHeadDim = 256;
 inline constexpr int kSgfNRot = 64;
 inline constexpr int kSgfKvGroup = 64;
 inline constexpr int kSgfBridgeCap = 256;
-inline constexpr int kSgfMaxFramePos = 16384;
+inline constexpr int kSgfMaxFramePos = 65536;
 inline constexpr int kSgfMaxSpecT = 16;
 inline constexpr int kSgfDecodeHeadroom = 32;
 inline constexpr int kSgfDecodeSplits = 64;
 inline constexpr int kSgfMaxLayers = 16;
+inline constexpr int kSgfRehydrateSinkCap = 512;
+inline constexpr float kSgfGistMassKnee = 40.0f;
+inline constexpr float kSgfGistSublinearBeta = 0.05f;
+inline constexpr float kSgfRecallMassKnee = 64.0f;
+inline constexpr float kSgfRecallSublinearAlpha = 0.35f;
+inline constexpr float kSgfRecallBiasMax = 0.80f;
+inline constexpr int kSgfMaxAnchorMaskRanges = 8;
+
+/// Up to 8 half-open `[start, end)` anchor-slot ranges (superseded stale code/definitions in `[sink_cap, n_anchor)`)
+/// masked with a finite large negative bias during the current turn and automatically restored on the next clear/finalize.
+struct SgfAnchorMaskRanges {
+    int32_t count = 0;
+    int32_t start[kSgfMaxAnchorMaskRanges]{};
+    int32_t end[kSgfMaxAnchorMaskRanges]{};
+};
 
 struct SgfLayout {
     int32_t anchor_cap = 1024;
@@ -63,6 +79,12 @@ struct SgfLayout {
             l.recalled_cap = 1024;
             l.bridge_cap = kSgfBridgeCap;
             l.window_cap = 2048;
+        } else if (preset == SgfPreset::Agent) {
+            l.anchor_cap = 40960;
+            l.gist_cap = 2048;
+            l.recalled_cap = 2048;
+            l.bridge_cap = kSgfBridgeCap;
+            l.window_cap = 8192;
         } else {
             l.anchor_cap = 1024;
             l.gist_cap = 2048;
@@ -94,7 +116,7 @@ struct alignas(16) SgfControl {
     int32_t win_head = 0;            ///< ring buffer head in [0, window_cap)
     int32_t n_bridge = 0;            ///< transient draft count (verify) or drain count (absorb)
     int32_t absorb_count = 0;        ///< cumulative absorption batches run on this layer
-    float recall_bias_scale = 1.0f;  ///< scales [recalled] log_bias vs mean gist mass (STRATA_SGF_RECALL_BIAS_SCALE)
+    float recall_bias_scale = 0.5f;  ///< scales [recalled] log_bias vs mean gist mass (STRATA_SGF_RECALL_BIAS_SCALE)
     int64_t total_seen = 0;          ///< cumulative committed tokens
     int64_t merge_count = 0;         ///< cumulative merges into existing gist slots
     float frame_gist_end = 0.0f;     ///< end of gist frame positions (== n_anchor when n_gist == 0)
@@ -205,5 +227,11 @@ void sgf_rehydrate_attn_and_append(const SgfFieldDevice& f, const float* q_pre, 
 /// Finalize `[recalled]` after rehydration: sets `n_recalled`, assigns contiguous `frame_pos` for `[recalled]`,
 /// advances `frame_win_start`, and realigns `window` `frame_pos` to `[frame_win_start, frame_win_start + n_window)`.
 void sgf_recalled_finalize(const SgfFieldDevice& f, int n_recalled, void* stream);
+
+/// Mask superseded `[sink_cap, n_anchor)` anchor slot ranges with a finite negative bias for the current turn.
+void sgf_mask_anchor_ranges(const SgfFieldDevice& f, const SgfAnchorMaskRanges& ranges, void* stream);
+
+/// Dynamically update `ctrl->recall_bias_scale` in-place (async, non-mutating to field data).
+void sgf_set_recall_bias_scale(const SgfFieldDevice& f, float scale, void* stream);
 
 }  // namespace strata::kernels

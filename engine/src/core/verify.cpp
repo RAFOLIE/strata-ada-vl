@@ -3640,8 +3640,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
                 if (moe_ex) {
-                    native_router_topk_logits_ex(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
-                                                 moe_norm_mode_, moe_adaptive_tau_, moe_global_alpha_, cs);
+                    static const bool route_plan_16_on = [] {
+                        const char* v = std::getenv("STRATA_ROUTE_PLAN_16_EX");
+                        return v == nullptr || v[0] == '\0' || v[0] != '0';
+                    }();
+                    const bool can_fuse_16 = route_plan_16_on && !ar_on() && dev_hits && NE == 256 && K == 16 &&
+                                             n >= 1 && n <= 16 && !rs_on_ && hits_.d_res != nullptr &&
+                                             g_route_prior() <= 0.0f &&
+                                             !(tail_renorm_env && !batch_rec_ && remote_opt_ == nullptr &&
+                                               strata::core::tail_skip_rank() > 0);
+                    if (can_fuse_16) {
+                        route_and_plan_256x16_ex(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                                 moe_norm_mode_, moe_adaptive_tau_, moe_global_alpha_,
+                                                 hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                                 (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                                 (long long) max_t_ * K, cs);
+                        plan_fused = true;
+                    } else {
+                        native_router_topk_logits_ex(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
+                                                     moe_norm_mode_, moe_adaptive_tau_, moe_global_alpha_, cs);
+                    }
                 } else
 #ifdef STRATA_Q4_OPT
                 if (NE == 256) {   // qwen4-opt: top-8 on the logits; with every expert resident the plan rides in the same launch
@@ -3710,7 +3728,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
-            if (dev_hits)
+            if (dev_hits && !plan_fused)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);

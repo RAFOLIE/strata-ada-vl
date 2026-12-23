@@ -29,6 +29,11 @@ struct OrbitalConfig {
     float write_gate_threshold = 0.0f;      ///< Optional minimum salience to retain on ingest (0 = adaptive budget eviction)
     bool include_superseded_on_history_query = true;  ///< Pull immediate superseded predecessor on history/diff queries
     bool enabled = true;                    ///< Master enable switch (--sgf-orbital on|off)
+    bool sgfq_enabled = false;              ///< T07/T16: enable SGFq semantic fallback (--sgfq on|off, default off)
+    size_t sgfq_budget_bytes = 256ULL << 20;///< Hard RAM cap across SGFq key indices (default 256 MiB)
+    int32_t sgfq_block_tokens = 64;         ///< Tokens summarized per SGFq block digest
+    float sgfq_lexical_bypass_score = 120.0f;///< Bypass SGFq scan only on sharp high-confidence lexical hit
+    int32_t sgfq_max_candidates = 8;        ///< Max extra semantic blocks fused per recall pass
 };
 
 using SgfOrbitalConfig = OrbitalConfig;
@@ -71,6 +76,9 @@ struct RehydrationPlan {
     uint32_t skipped_in_anchor_or_window = 0; ///< Candidates skipped because already resident in GPU anchor/window
     uint32_t skipped_superseded = 0;        ///< Candidates suppressed because superseded by a newer overwrite record
     uint32_t graph_expanded_spans = 0;      ///< Spans added via 1-2 hop entity/variable/file graph expansion
+    float top_direct_score = 0.0f;          ///< Highest direct lexical retrieval score (used for SGFq fast-path bypass)
+    float recommended_bias_scale = 0.5f;    ///< Adaptive [recalled] log_bias scale in [0.35, 0.85] for P3 A2
+    std::vector<std::pair<int64_t, int64_t>> superseded_anchor_ranges; ///< Superseded [orig_pos, orig_end_pos) ranges to mask if resident in [anchor]
 };
 
 /// Live telemetry & bounded-memory accounting for diagnostics and acceptance logging.
@@ -131,6 +139,10 @@ public:
     /// Drops any records extending past `pos` (for conversation rollback/branch; pos <= 0 resets all).
     void truncate_to(int64_t pos);
 
+    /// Deep-clones this session's orbital memory state (config, vocab/decoder, records, index, overwrite graph)
+    /// into an independent instance for multi-session park/restore isolation.
+    std::unique_ptr<SgfOrbitalMemory> clone_state() const;
+
     /// Logical token cursor (highest tok_end ingested since last reset).
     int64_t ingested_tokens() const noexcept;
 
@@ -184,6 +196,27 @@ public:
     /// header tokens and capping to `max_query_tokens`).
     std::vector<int32_t> extract_query_tokens(const int32_t* prompt_tokens, size_t prompt_len,
                                               size_t max_query_tokens = 256) const;
+
+    /// T07/T16 SGFq: ingests pre-RoPE RMSNormed K `[n_tokens, 2, 256]` for representative QSA slot (0=L2, 1=L5, 2=L8).
+    void ingest_sgfq_keys(int layer_slot, int64_t pos0, size_t n_tokens, const float* k_nx2x256);
+
+    /// T16 SGFq: returns true when SGFq semantic probe & hybrid fusion should run for `plan`.
+    /// Triggers whenever `plan.spans.empty()`, `top_direct_score < 120.0f`, lexical scores are flat,
+    /// or `plan.spans` contains `hop > 0` graph-expanded spans needing semantic verification.
+    bool should_run_sgfq(const RehydrationPlan& plan, int32_t max_recalled_tokens) const noexcept;
+
+    /// T07/T16 SGFq: fuses hybrid semantic bbox+mean candidates into `plan`.
+    /// `q_mean_3x2x256` holds 6 query vectors: [slot0_h0..slot2_h1] (each 256 floats across QSA layers {2, 5, 8}).
+    /// Never hard-prunes `hop_depth == 0` lexical targets; only prunes unsupported `hop_depth > 0` noise.
+    bool fuse_sgfq_candidates(RehydrationPlan& plan,
+                              const float* q_mean_3x2x256,
+                              const int32_t* all_prompt_tokens,
+                              size_t prompt_len,
+                              int32_t max_recalled_tokens,
+                              int64_t anchor_end_pos,
+                              int64_t window_start_pos) const;
+
+    size_t sgfq_bytes_used() const noexcept;
 
     // ---- Telemetry ----
 

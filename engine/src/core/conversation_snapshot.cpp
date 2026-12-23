@@ -731,7 +731,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                             return true;
                         })) return false;
                 } else {
-                    dst[i]->resize(sizes[i]);
+                    if (src[i] != nullptr) dst[i]->resize_for_overwrite(sizes[i]);
+                    else dst[i]->resize(sizes[i]);
                     if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                             return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
                         })) return false;
@@ -750,7 +751,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                             (st.kv_mode == 0 || on_device(src[i]));
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
-        if (staged) dst[i]->resize_for_overwrite(sizes[i]);
+        if (staged || src[i] != nullptr) dst[i]->resize_for_overwrite(sizes[i]);
         else dst[i]->resize(sizes[i]);
         const auto t2 = tick();
         if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;

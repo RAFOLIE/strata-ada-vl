@@ -38,6 +38,15 @@ void native_router_topk_logits_ex(const float* logits, int32_t* ids, float* weig
                                   int n_expert, int k, int n_tok,
                                   MoeNormMode mode, float adaptive_tau, float global_alpha,
                                   void* stream);
+/// Fused sm_89 256x16 extended router + resident hits plan (Strata v12 T05):
+/// Combines native_router_topk_logits_ex (n_expert=256, k=16, n_tok in 1..16) with resident_hits_plan
+/// in a single kernel launch (0 B local/stack), compacting pruned (-1) and non-resident slots before grouping.
+/// Output ids, weights, and plan layout are bit-for-bit identical to the two-kernel sequence.
+void route_and_plan_256x16_ex(const float* logits, int32_t* ids, float* weights, int n_tok,
+                              MoeNormMode mode, float adaptive_tau, float global_alpha,
+                              const int32_t* res_layer, const uint8_t* cache_base,
+                              const unsigned long long* slot_off, long long blob,
+                              int32_t* pl, long long capx, void* stream);
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
