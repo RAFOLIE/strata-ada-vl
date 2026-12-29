@@ -1,6 +1,8 @@
 // T06 unit test: verifies sparse pinned SGF snapshot/restore roundtrip (including Agent preset 4K < 60 MiB & < 15 ms,
 // window ring wraparound, gist + recalled preservation, zero ghost slots after rollback) and SgfOrbitalMemory
 // multi-session clone_state() isolation.
+#include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/sgf_orbital.hpp"
 #include "strata/core/sgf_state.hpp"
@@ -14,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 using namespace strata::core;
@@ -173,6 +176,65 @@ void test_sparse_snapshot_agent_4k_and_wrap() {
     check(snap_check.layers.size() == snap_4k.layers.size(), "layer count equal");
     for (int l = 0; l < n_layers; ++l) {
         check(snap_check.layers[l].raw_bytes == snap_4k.layers[l].raw_bytes, "sparse snapshot roundtrip bit-exact");
+    }
+
+    // T25: Verify session_file_write -> session_file_read -> conversation_checkpoint_validate (is_sgf_session == true)
+    {
+        SgfConfig scfg = sgf_config();
+        scfg.enabled = true;
+        scfg.preset = SgfPreset::Agent;
+        sgf_set_config(scfg);
+
+        ModelGeometry mg{};
+        mg.n_embd = 256; mg.n_layers = n_layers * 4; mg.qsa_interval = 4;
+        mg.ssm_state_size = 16; mg.ssm_k_heads = 2; mg.ssm_v_heads = 2;
+        mg.ssm_d_conv = 4; mg.ssm_conv_channels = 32; mg.ssm_value_dim = 32;
+        mg.n_head = 16; mg.n_head_kv = 2; mg.head_dim = 256;
+        mg.idx_q_heads = 2; mg.idx_key_dim = 16; mg.hc = 1; mg.hc_lr = 1;
+        mg.n_expert = 4; mg.n_ff = 64;
+
+        SessionState ss{};
+        ss.layer_lo = 0; ss.layer_hi = mg.n_layers;
+        ss.max_cells = 8192;
+        ss.gdn_alloc = mg.n_gdn_layers();
+        ss.qsa_ord0 = 0; ss.qsa_alloc = n_layers;
+        ss.qsa_states = states.data();
+        ConversationStateSizes z{};
+        std::string verr;
+        check(conversation_session_sizes(mg, ss, z, verr), "t25: conversation_session_sizes");
+        std::vector<uint8_t> dummy_gdn(z.gdn, 0x3A);
+        ss.gdn_state = reinterpret_cast<float*>(dummy_gdn.data());
+
+        SavedConversation disk_in;
+        disk_in.layer_lo = ss.layer_lo; disk_in.layer_hi = ss.layer_hi;
+        disk_in.live.ids.assign(4096, 42);
+        disk_in.live.gdn = dummy_gdn;
+        disk_in.live.sgf = snap_4k;
+
+        SessionReadLimits lim;
+        check(conversation_session_read_limits(lim, ss, mg, nullptr, 8192, 2, verr),
+              "t25: conversation_session_read_limits for SGF session");
+        if (lim.geometry) disk_in.geometry = *lim.geometry;
+
+        const auto tmp = std::filesystem::temp_directory_path() / "strata-t25-sgf-validate.session";
+        const SessionFileIdentity fid{0x53474612ull, 0x2501ull};
+        size_t write_bytes = 0, read_bytes = 0;
+        check(session_file_write(tmp.string(), disk_in, fid, write_bytes, verr), "t25: session_file_write SGF");
+        SavedConversation disk_out;
+        check(session_file_read(tmp.string(), fid, disk_out, read_bytes, verr, lim),
+              "t25: session_file_read SGF with runtime limits");
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+
+        check(conversation_checkpoint_validate(disk_out.live, ss, mg, verr),
+              "t25: restored SGF checkpoint passes conversation_checkpoint_validate");
+        check(disk_out.live.sgf.layers.size() == (size_t) n_layers, "t25: 10 SGF layers restored");
+        for (int l = 0; l < n_layers; ++l) {
+            check(disk_out.live.sgf.layers[l].raw_bytes == snap_4k.layers[l].raw_bytes,
+                  "t25: restored SGF layer raw_bytes matches byte-for-byte");
+        }
+        scfg.enabled = false;
+        sgf_set_config(scfg);
     }
 
     // Also test Compact preset past anchor+window to exercise gist + window ring wraparound

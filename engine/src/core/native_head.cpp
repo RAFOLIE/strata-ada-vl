@@ -1,7 +1,9 @@
 #include "strata/core/native_head.hpp"
+#include "strata/abi/runtime_abi.h"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -15,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -38,12 +41,75 @@ void ck_cuda(cudaError_t e, const char* what) {
 }
 }  // namespace
 
+bool NativeHead::type_supported(int ggml_type) noexcept {
+    return ggml_type == kGgmlTypeBf16 || strata::kernels::native_mmvq_supported(ggml_type);
+}
+
+std::size_t NativeHead::type_weight_bytes(int ggml_type, int n_in, int n_out) {
+    if (ggml_type == kGgmlTypeBf16) {
+        if (n_in <= 0 || (n_in % 2) != 0 || n_out <= 0) {
+            throw std::invalid_argument("native head BF16 requires positive even n_in and positive n_out");
+        }
+        if (static_cast<std::size_t>(n_in) > (std::numeric_limits<std::size_t>::max)() / sizeof(uint16_t)) {
+            throw std::length_error("native head BF16 row byte count overflows size_t");
+        }
+        const std::size_t row_b = static_cast<std::size_t>(n_in) * sizeof(uint16_t);
+        if (row_b > (std::numeric_limits<std::size_t>::max)() / static_cast<std::size_t>(n_out)) {
+            throw std::length_error("native head BF16 weight byte count overflows size_t");
+        }
+        return row_b * static_cast<std::size_t>(n_out);
+    }
+    return strata::kernels::native_mmvq_weight_bytes(ggml_type, n_in, n_out);
+}
+
+uint64_t NativeHead::peek_weight_bytes(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out) {
+    if (shards.empty() || n_in <= 0 || n_in > INT_MAX || (n_in % 256) != 0 || n_out > INT_MAX) {
+        return 0;
+    }
+    try {
+        const strata::GgufModel model(shards);
+        size_t at = 0;
+        const strata::TensorInfo* tensor = model.find("output.weight", &at);
+        if (!tensor || tensor->shape.size() != 2 || tensor->shape[0] != static_cast<uint64_t>(n_in)) {
+            return 0;
+        }
+        const uint64_t eff_out = n_out > 0 ? static_cast<uint64_t>(n_out) : tensor->shape[1];
+        if (eff_out == 0 || eff_out > static_cast<uint64_t>(INT_MAX) || tensor->shape[1] != eff_out) {
+            return 0;
+        }
+        if (!type_supported(static_cast<int>(tensor->type))) {
+            return 0;
+        }
+        const uint64_t bytes = static_cast<uint64_t>(
+            type_weight_bytes(static_cast<int>(tensor->type), static_cast<int>(n_in), static_cast<int>(eff_out)));
+        const strata::GgufFile& gguf = model.shard(at);
+        const uint64_t payload = gguf.file_size() - gguf.data_start();
+        if (bytes == 0 || tensor->offset > payload || bytes > payload - tensor->offset) {
+            return 0;
+        }
+        return bytes;
+    } catch (...) {
+        return 0;
+    }
+}
+
 NativeHead::~NativeHead() {
     unload();
 }
 
 void NativeHead::unload() {
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    if (external_owned_) {
+        external_owned_ = false;
+        scratch_ = nullptr;
+        weights_ = nullptr;
+        host_ = nullptr;
+        bytes_ = 0;
+        n_in_ = n_out_ = 0;
+        type_ = -1;
+        device_ = -1;
+        return;
+    }
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
         if (ev_done_) cudaEventDestroy((cudaEvent_t) ev_done_);
@@ -111,12 +177,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         size_t at = 0;
         const strata::TensorInfo* tensor = model.find("output.weight", &at);
         const strata::GgufFile& gguf = model.shard(at);
-        if (!tensor || !strata::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
+        if (!tensor || !NativeHead::type_supported((int) tensor->type) || tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t bytes = NativeHead::type_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -132,6 +198,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
         const char* np = std::getenv("STRATA_PEER_NO_P2P");
         if (sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+            (int) tensor->type != kGgmlTypeBf16 &&
             !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && std::getenv("STRATA_Q8_SM60") != nullptr) &&
             n_out >= 2 && !(np != nullptr && std::atoi(np) != 0)) {
             int p01 = 0, p10 = 0;
@@ -322,6 +389,46 @@ bool NativeHead::mtp_has_draft_vocab(const std::string& mtp_dir, const std::stri
     return sz >= 4 && (sz % 4) == 0;
 }
 
+void NativeHead::export_to_substrate(StrataSubstrateContext* ctx) {
+    if (ctx == nullptr || weights_ == nullptr) return;
+    ctx->d_lm_head = weights_;
+    ctx->h_lm_head_host = host_;
+    ctx->d_lm_head_scratch = scratch_;
+    ctx->lm_head_bytes = bytes_;
+    ctx->lm_head_n_in = n_in_;
+    ctx->lm_head_n_out = n_out_;
+    ctx->lm_head_type = type_;
+    ctx->lm_head_device = device_;
+    ctx->lm_head_bitplane_inplace = is_bitplane_inplace() ? 1 : 0;
+    external_owned_ = true;
+}
+
+bool NativeHead::adopt_from_substrate(const StrataSubstrateContext* ctx, std::string& err) {
+    unload();
+    if (ctx == nullptr || ctx->d_lm_head == nullptr) {
+        err = "native head: substrate has no persistent LM head";
+        return false;
+    }
+    weights_ = ctx->d_lm_head;
+    host_ = ctx->h_lm_head_host;
+    scratch_ = ctx->d_lm_head_scratch;
+    bytes_ = ctx->lm_head_bytes;
+    n_in_ = ctx->lm_head_n_in;
+    n_out_ = ctx->lm_head_n_out;
+    type_ = ctx->lm_head_type;
+    device_ = ctx->lm_head_device;
+    external_owned_ = true;
+    if (ctx->lm_head_bitplane_inplace != 0) {
+        ScopedDev on0(device_ >= 0 ? device_ : 0);
+        bitplane_ = strata::kernels::vhead_bitplane_adopt_inplace(type_, weights_, n_in_, n_out_);
+        if (bitplane_ == nullptr) {
+            err = "native head: failed to adopt in-place bit-plane handle";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool NativeHead::enable_bitplane_inplace() {
 #if defined(__HIPCC__) || defined(STRATA_GPU_METAL)
     return false;
@@ -406,6 +513,9 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "native head wait ev_done");
             return true;
         }
+        if (is_bf16()) {
+            strata::kernels::bf16_gemv_fp32_mmvf(mixed, static_cast<const uint16_t*>(weights_), logits, n_in_, n_out_, stream);
+        } else
 #if !defined(STRATA_GPU_METAL)
         if (is_bitplane_inplace()) {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
@@ -580,6 +690,7 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+    if (external_owned_) return;
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
@@ -695,6 +806,31 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         err = std::string("native embedding: ") + e.what();
         return false;
     }
+}
+
+void NativeEmbed::export_to_substrate(StrataSubstrateContext* ctx) {
+    if (ctx == nullptr || dev_ == nullptr) return;
+    ctx->h_native_embed_host = host_;
+    ctx->d_native_embed_dev = dev_;
+    ctx->native_embed_bytes = bytes_;
+    ctx->native_embed_row_bytes = row_;
+    ctx->native_embed_n_embd = n_embd_;
+    ctx->native_embed_n_vocab = n_vocab_;
+    ctx->native_embed_type = type_;
+    external_owned_ = true;
+}
+
+bool NativeEmbed::adopt_from_substrate(const StrataSubstrateContext* ctx) {
+    if (ctx == nullptr || ctx->d_native_embed_dev == nullptr) return false;
+    host_ = ctx->h_native_embed_host;
+    dev_ = ctx->d_native_embed_dev;
+    bytes_ = ctx->native_embed_bytes;
+    row_ = ctx->native_embed_row_bytes;
+    n_embd_ = ctx->native_embed_n_embd;
+    n_vocab_ = ctx->native_embed_n_vocab;
+    type_ = ctx->native_embed_type;
+    external_owned_ = true;
+    return true;
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {

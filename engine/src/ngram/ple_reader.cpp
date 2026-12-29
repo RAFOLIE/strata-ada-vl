@@ -64,7 +64,7 @@ struct RowCache {
     bool clock_evict = false;
     uint32_t rb = ROW_BYTES;        // bytes per row
     std::vector<uint32_t> keys;     // sets * WAYS
-    std::vector<uint8_t> data;      // sets * WAYS * rb
+    std::unique_ptr<uint8_t[]> data;  // sets * WAYS * rb (uninitialized via make_unique_for_overwrite; keys[] guards validity)
     std::vector<uint8_t> next;      // per-set replacement pointer
     std::unique_ptr<std::atomic<uint8_t>[]> ref_bits;  // per-set 8-bit reference mask (1 bit/way)
     uint64_t used = 0;
@@ -76,7 +76,8 @@ struct RowCache {
         clock_evict = sets > 0 && ple_clock_cache_enabled();
         rb = row_bytes;
         keys.assign(sets * WAYS, EMPTY);
-        data.assign(sets * WAYS * rb, 0);
+        const size_t data_bytes = (size_t) sets * WAYS * rb;
+        data = data_bytes > 0 ? std::make_unique_for_overwrite<uint8_t[]>(data_bytes) : nullptr;
         next.assign(sets, 0);
         if (clock_evict) {
             ref_bits.reset(new std::atomic<uint8_t>[sets]);

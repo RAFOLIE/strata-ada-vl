@@ -1,4 +1,5 @@
 #include "strata/core/native_dense.hpp"
+#include "strata/abi/runtime_abi.h"
 #include "strata/core/dense_arena.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -386,16 +387,132 @@ void NativeDense::release() {
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     for (const void* p : hc_soa_keys_) strata::kernels::fused_gr_hc_soa128_unregister(p);
-    if (scratch_) cudaFree(scratch_);
-    for (void* p : weights_) cudaFree(p);
+    if (!external_owned_) {
+        if (scratch_) cudaFree(scratch_);
+        for (void* p : weights_) cudaFree(p);
+    }
+    external_owned_ = false;
     scratch_ = nullptr;
+    scratch_bytes_ = 0;
     weights_.clear();
+    weight_sizes_.clear();
     packed_keys_.clear();
     hc_soa_keys_.clear();
+    packed_reg_infos_.clear();
+    hc_soa_reg_infos_.clear();
     layer_bytes_.clear();
     bytes_ = 0;
     tensor_count_ = 0;
     allocated_ = 0;
+}
+
+void NativeDense::export_to_substrate(StrataSubstrateContext* ctx, const WeightTable& /*table*/) {
+    if (ctx == nullptr) return;
+    if (!weights_.empty() && ctx->host_alloc != nullptr) {
+        auto* arr = static_cast<void**>(ctx->host_alloc(ctx->host_opaque, weights_.size() * sizeof(void*)));
+        auto* szs = static_cast<uint64_t*>(ctx->host_alloc(ctx->host_opaque, weights_.size() * sizeof(uint64_t)));
+        if (arr != nullptr && szs != nullptr) {
+            std::memcpy(arr, weights_.data(), weights_.size() * sizeof(void*));
+            for (size_t i = 0; i < weights_.size(); ++i) {
+                szs[i] = i < weight_sizes_.size() ? weight_sizes_[i] : 0ull;
+            }
+            ctx->d_native_dense_allocs = arr;
+            ctx->h_native_dense_alloc_bytes = szs;
+            ctx->n_native_dense_allocs = static_cast<uint32_t>(weights_.size());
+        }
+    }
+    ctx->d_native_dense_scratch = scratch_;
+    ctx->native_dense_scratch_bytes = scratch_bytes_;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        ctx->d_hc_scratch[0] = g_hc_scratch[dev][0][0];
+        ctx->d_hc_scratch[1] = g_hc_scratch[dev][0][1];
+        ctx->d_hc_scratch[2] = g_hc_scratch[dev][1][0];
+        ctx->d_hc_scratch[3] = g_hc_scratch[dev][1][1];
+    }
+    ctx->native_dense_weight_bytes = bytes_;
+    ctx->native_dense_alloc_bytes = allocated_;
+    ctx->native_dense_tensor_count = tensor_count_;
+    if (!packed_reg_infos_.empty() && ctx->host_alloc != nullptr) {
+        auto* arr = static_cast<StrataNativePackedRegPod*>(
+            ctx->host_alloc(ctx->host_opaque, packed_reg_infos_.size() * sizeof(StrataNativePackedRegPod)));
+        if (arr != nullptr) {
+            for (size_t i = 0; i < packed_reg_infos_.size(); ++i) {
+                arr[i].gguf_weights = packed_reg_infos_[i].gguf;
+                arr[i].packed = packed_reg_infos_[i].packed;
+                arr[i].n_in = packed_reg_infos_[i].n_in;
+                arr[i].n_out = packed_reg_infos_[i].n_out;
+            }
+            ctx->h_native_packed_regs = arr;
+            ctx->n_native_packed_regs = static_cast<uint32_t>(packed_reg_infos_.size());
+        }
+    }
+    if (!hc_soa_reg_infos_.empty() && ctx->host_alloc != nullptr) {
+        auto* arr = static_cast<StrataHcSoaRegPod*>(
+            ctx->host_alloc(ctx->host_opaque, hc_soa_reg_infos_.size() * sizeof(StrataHcSoaRegPod)));
+        if (arr != nullptr) {
+            for (size_t i = 0; i < hc_soa_reg_infos_.size(); ++i) {
+                arr[i].q8_dev = hc_soa_reg_infos_[i].q8_dev;
+                arr[i].is_up = hc_soa_reg_infos_[i].is_up;
+                arr[i].pad0 = 0;
+            }
+            ctx->h_hc_soa_regs = arr;
+            ctx->n_hc_soa_regs = static_cast<uint32_t>(hc_soa_reg_infos_.size());
+        }
+    }
+    external_owned_ = true;
+}
+
+bool NativeDense::adopt_from_substrate(const StrataSubstrateContext* ctx, std::string& err) {
+    release();
+    if (ctx == nullptr || ctx->d_native_dense_scratch == nullptr) {
+        err = "native dense: substrate has no persistent allocations";
+        return false;
+    }
+    external_owned_ = true;
+    scratch_ = ctx->d_native_dense_scratch;
+    scratch_bytes_ = ctx->native_dense_scratch_bytes;
+    bytes_ = ctx->native_dense_weight_bytes;
+    allocated_ = ctx->native_dense_alloc_bytes;
+    tensor_count_ = static_cast<size_t>(ctx->native_dense_tensor_count);
+    if (ctx->d_native_dense_allocs != nullptr && ctx->n_native_dense_allocs > 0) {
+        weights_.assign(ctx->d_native_dense_allocs, ctx->d_native_dense_allocs + ctx->n_native_dense_allocs);
+        if (ctx->h_native_dense_alloc_bytes != nullptr) {
+            weight_sizes_.assign(ctx->h_native_dense_alloc_bytes,
+                                 ctx->h_native_dense_alloc_bytes + ctx->n_native_dense_allocs);
+        } else {
+            weight_sizes_.assign(ctx->n_native_dense_allocs, 0ull);
+        }
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        g_hc_scratch[dev][0][0] = ctx->d_hc_scratch[0];
+        g_hc_scratch[dev][0][1] = ctx->d_hc_scratch[1];
+        g_hc_scratch[dev][1][0] = ctx->d_hc_scratch[2];
+        g_hc_scratch[dev][1][1] = ctx->d_hc_scratch[3];
+        if (g_hc_scratch[dev][0][0] != nullptr) {
+            for (int i = 0; i < 2; ++i) {
+                if (g_hc_ev[dev][i] == nullptr &&
+                    cudaEventCreateWithFlags(&g_hc_ev[dev][i], cudaEventDisableTiming) != cudaSuccess) {
+                    err = "native dense adopt: scratch event create failed";
+                    return false;
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < ctx->n_native_packed_regs; ++i) {
+        const auto& r = ctx->h_native_packed_regs[i];
+        strata::kernels::native_q8_0_packed_register(r.gguf_weights, r.packed, r.n_in, r.n_out);
+        packed_keys_.push_back(r.gguf_weights);
+        packed_reg_infos_.push_back({r.gguf_weights, r.packed, r.n_in, r.n_out});
+    }
+    for (uint32_t i = 0; i < ctx->n_hc_soa_regs; ++i) {
+        const auto& r = ctx->h_hc_soa_regs[i];
+        strata::kernels::fused_gr_hc_soa128_register_existing(r.q8_dev, r.is_up != 0);
+        hc_soa_keys_.push_back(r.q8_dev);
+        hc_soa_reg_infos_.push_back({r.q8_dev, r.is_up});
+    }
+    return true;
 }
 
 uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
@@ -741,7 +858,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
                     ref.hc_q8 = p;
-                    if (hc_own) weights_.push_back(hc_own.release());
+                    if (hc_own) { weights_.push_back(hc_own.release()); weight_sizes_.push_back(bytes); }
                     hc_q8_bytes += bytes;
                     ++hc_q8_count;
                     allocated += arena_on ? dense_arena_align_up(bytes) : alloc_bytes(bytes);
@@ -766,7 +883,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 void* p = nullptr;
                 DevicePtr hc_own;
                 if (alloc_weight(bytes, p, hc_own) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
-                if (hc_own) weights_.push_back(hc_own.release());
+                if (hc_own) { weights_.push_back(hc_own.release()); weight_sizes_.push_back(bytes); }
                 if (skipped) {
                     std::vector<uint16_t> host;
                     if (!table.read_bf16_host(name, host, err)) return false;
@@ -796,6 +913,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!is_down && !is_up) continue;
                 if (strata::kernels::fused_gr_hc_soa128_repack_inplace((uint8_t*) ref.hc_q8, ref.ne0, ref.ne1, is_up, nullptr)) {
                     hc_soa_keys_.push_back(ref.hc_q8);
+                    hc_soa_reg_infos_.push_back({ref.hc_q8, is_up ? 1 : 0});
                     ++soa_repacked;
                 }
             }
@@ -815,6 +933,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         void* b = nullptr;
                         if (cudaMalloc(&b, (size_t) elems * 2) != cudaSuccess) { err = "native dense (STRATA_HC_Q8): scratch alloc"; return false; }
                         weights_.push_back(b);
+                        weight_sizes_.push_back(elems * 2);
                         g_hc_scratch[dev][c][i] = b;
                     }
                 for (int i = 0; i < 2; ++i)
@@ -825,14 +944,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;
-        const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
+        const uint64_t sc_bytes = strata::kernels::native_q8_1_bytes(max_in);
+        const auto status = cudaMalloc(&allocation, sc_bytes);
         DevicePtr scratch(allocation);
         if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }        // All checks and allocations finish before publishing any reference.
+        scratch_bytes_ = sc_bytes;
         if (arena_own) {
             weights_.push_back(arena_own.release());
+            weight_sizes_.push_back(arena.cap);
             allocated = dense_arena_granule_bytes(arena.cap);
         } else {
             weights_.reserve(weights_.size() + pending.size());
+            weight_sizes_.reserve(weight_sizes_.size() + pending.size());
         }
         uint64_t packed_bytes = 0, inplace_bytes = 0;
         size_t packed_count = 0, inplace_count = 0;
@@ -845,17 +968,19 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 strata::kernels::native_q8_0_packed_register(item.data_ptr, item.data_ptr, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
                 packed_keys_.push_back(item.data_ptr);
+                packed_reg_infos_.push_back({item.data_ptr, item.data_ptr, (int) item.ref->ne0, (int) item.ref->ne1});
                 inplace_bytes += item.bytes;
                 ++inplace_count;
             } else if (item.packed_ptr) {
                 strata::kernels::native_q8_0_packed_register(item.data_ptr, item.packed_ptr, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
                 packed_keys_.push_back(item.data_ptr);
+                packed_reg_infos_.push_back({item.data_ptr, item.packed_ptr, (int) item.ref->ne0, (int) item.ref->ne1});
                 packed_bytes += item.bytes;
                 ++packed_count;
-                if (item.packed) weights_.push_back(item.packed.release());
+                if (item.packed) { weights_.push_back(item.packed.release()); weight_sizes_.push_back(item.bytes); }
             }
-            if (item.data) weights_.push_back(item.data.release());
+            if (item.data) { weights_.push_back(item.data.release()); weight_sizes_.push_back(item.bytes); }
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",

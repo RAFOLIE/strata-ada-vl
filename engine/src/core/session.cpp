@@ -1,5 +1,7 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include "strata/abi/runtime_abi.h"
+#include "strata/core/sgf_state.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -71,8 +73,11 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
-    if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+    // When SessionBuildScope provides an external RoPE donor (bslot_ss[0][1..7]), all layers borrow it.
+    if (g.n_qsa_layers() > 0) {
+        const bool own_first_rope = (session_build_share_rope() == nullptr);
+        n += qsa_state_bytes(g, max_cells, own_first_rope) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+    }
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -123,7 +128,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
+    const QsaState* ext_rope = session_build_share_rope();
+    const uint64_t first = qsa_state_bytes(g, max_cells, ext_rope == nullptr), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
@@ -138,7 +144,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0, host_start) == 0)
+                           s.qsa_states[s.qsa_ord0 + j],
+                           j == 0 ? ext_rope : &s.qsa_states[s.qsa_ord0], 0, host_start) == 0)
             return 0;
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
@@ -237,6 +244,177 @@ void session_release(SessionState& s) {
             strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
             s.qsa_states[j].owns_rope = false;
         }
+}
+
+namespace {
+struct SessionCorePod {
+    GdnBuffers gdn;
+    float* gdn_state;
+    void* qsa_state_arena;
+    QsaBuffers qsa_bufs;
+    void* qsa_buf_arena;
+    MoEBuffers moe;
+    void* moe_arena;
+    BlockBuffers block;
+    void* block_arena;
+    float* R;
+    float* ple_hist;
+};
+}  // namespace
+
+bool session_export_pod(const SessionState& s, void* d_sbuf, uint64_t d_sbuf_bytes,
+                        StrataSubstrateContext* ctx, StrataSessionPod& out) {
+    if (ctx == nullptr || ctx->host_alloc == nullptr || d_sbuf == nullptr) return false;
+    if (out.h_session_core_blob != nullptr && ctx->host_free != nullptr) {
+        ctx->host_free(ctx->host_opaque, out.h_session_core_blob);
+        out.h_session_core_blob = nullptr;
+    }
+    if (out.h_qsa_states_blob != nullptr && ctx->host_free != nullptr) {
+        ctx->host_free(ctx->host_opaque, out.h_qsa_states_blob);
+        out.h_qsa_states_blob = nullptr;
+    }
+    if (out.h_sgf_layers_blob != nullptr && ctx->host_free != nullptr) {
+        ctx->host_free(ctx->host_opaque, out.h_sgf_layers_blob);
+        out.h_sgf_layers_blob = nullptr;
+    }
+
+    out.d_sbuf = d_sbuf;
+    out.d_sbuf_bytes = d_sbuf_bytes;
+    out.max_cells = s.max_cells;
+    out.k = s.k;
+    out.layer_lo = s.layer_lo;
+    out.layer_hi = s.layer_hi;
+    out.qsa_ord0 = s.qsa_ord0;
+    out.qsa_alloc = s.qsa_alloc;
+    out.gdn_ord0 = s.gdn_ord0;
+    out.gdn_alloc = s.gdn_alloc;
+    out.ple_prev[0] = s.ple_prev[0];
+    out.ple_prev[1] = s.ple_prev[1];
+    out.ple_token = s.ple_token;
+
+    SessionCorePod core{};
+    core.gdn = s.gdn;
+    core.gdn_state = s.gdn_state;
+    core.qsa_state_arena = s.qsa_state_arena;
+    core.qsa_bufs = s.qsa_bufs;
+    core.qsa_buf_arena = s.qsa_buf_arena;
+    core.moe = s.moe;
+    core.moe_arena = s.moe_arena;
+    core.block = s.block;
+    core.block_arena = s.block_arena;
+    core.R = s.R;
+    core.ple_hist = s.ple_hist;
+
+    if (out.h_session_core_blob != nullptr && ctx->host_free != nullptr) {
+        ctx->host_free(ctx->host_opaque, out.h_session_core_blob);
+        out.h_session_core_blob = nullptr;
+    }
+    if (out.h_qsa_states_blob != nullptr && ctx->host_free != nullptr) {
+        ctx->host_free(ctx->host_opaque, out.h_qsa_states_blob);
+        out.h_qsa_states_blob = nullptr;
+    }
+    if (out.h_sgf_layers_blob != nullptr && ctx->host_free != nullptr) {
+        ctx->host_free(ctx->host_opaque, out.h_sgf_layers_blob);
+        out.h_sgf_layers_blob = nullptr;
+    }
+    out.h_qsa_states_bytes = 0;
+    out.h_sgf_layers_bytes = 0;
+
+    out.h_session_core_bytes = sizeof(SessionCorePod);
+    out.h_session_core_blob = ctx->host_alloc(ctx->host_opaque, out.h_session_core_bytes);
+    if (!out.h_session_core_blob) return false;
+    std::memcpy(out.h_session_core_blob, &core, sizeof(SessionCorePod));
+
+    if (s.qsa_alloc > 0 && s.qsa_states != nullptr) {
+        out.h_qsa_states_bytes = static_cast<size_t>(s.qsa_alloc) * sizeof(QsaState);
+        out.h_qsa_states_blob = ctx->host_alloc(ctx->host_opaque, out.h_qsa_states_bytes);
+        if (!out.h_qsa_states_blob) return false;
+        auto* qdst = static_cast<QsaState*>(out.h_qsa_states_blob);
+        bool any_sgf = false;
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            qdst[j] = s.qsa_states[s.qsa_ord0 + j];
+            if (qdst[j].sgf != nullptr) any_sgf = true;
+            qdst[j].sgf = nullptr;  // never carry DLL-owned pointer across FreeLibrary
+        }
+        if (any_sgf) {
+            out.h_sgf_layers_bytes = static_cast<size_t>(s.qsa_alloc) * sizeof(SgfLayerState);
+            out.h_sgf_layers_blob = ctx->host_alloc(ctx->host_opaque, out.h_sgf_layers_bytes);
+            if (!out.h_sgf_layers_blob) return false;
+            auto* sdst = static_cast<SgfLayerState*>(out.h_sgf_layers_blob);
+            for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+                if (s.qsa_states[s.qsa_ord0 + j].sgf != nullptr) {
+                    sdst[j] = *s.qsa_states[s.qsa_ord0 + j].sgf;
+                } else {
+                    sdst[j] = SgfLayerState{};
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool session_adopt_pod(const StrataSessionPod& pod, const ModelGeometry& g, SessionState& s,
+                       bool adopt_global_rope) {
+    if (pod.d_sbuf == nullptr || pod.h_session_core_blob == nullptr ||
+        pod.h_session_core_bytes != sizeof(SessionCorePod)) {
+        return false;
+    }
+    SessionCorePod core{};
+    std::memcpy(&core, pod.h_session_core_blob, sizeof(SessionCorePod));
+
+    s = SessionState{};
+    s.max_cells = pod.max_cells;
+    s.k = pod.k;
+    s.layer_lo = pod.layer_lo;
+    s.layer_hi = pod.layer_hi;
+    s.qsa_ord0 = pod.qsa_ord0;
+    s.qsa_alloc = pod.qsa_alloc;
+    s.gdn_ord0 = pod.gdn_ord0;
+    s.gdn_alloc = pod.gdn_alloc;
+    s.ple_prev[0] = pod.ple_prev[0];
+    s.ple_prev[1] = pod.ple_prev[1];
+    s.ple_token = pod.ple_token;
+
+    s.gdn = core.gdn;
+    s.gdn_state = core.gdn_state;
+    s.qsa_state_arena = core.qsa_state_arena;
+    s.qsa_bufs = core.qsa_bufs;
+    s.qsa_buf_arena = core.qsa_buf_arena;
+    s.moe = core.moe;
+    s.moe_arena = core.moe_arena;
+    s.block = core.block;
+    s.block_arena = core.block_arena;
+    s.R = core.R;
+    s.ple_hist = core.ple_hist;
+
+    const int64_t n_qsa_total = g.n_qsa_layers();
+    if (s.qsa_alloc > 0 && pod.h_qsa_states_blob != nullptr &&
+        pod.h_qsa_states_bytes == static_cast<size_t>(s.qsa_alloc) * sizeof(QsaState)) {
+        static std::vector<std::unique_ptr<QsaState[]>> adopted_qsa_storage;
+        const size_t arr_len = static_cast<size_t>(std::max<int64_t>(n_qsa_total, s.qsa_ord0 + s.qsa_alloc));
+        auto arr = std::make_unique<QsaState[]>(arr_len);
+        const auto* qsrc = static_cast<const QsaState*>(pod.h_qsa_states_blob);
+        const auto* ssrc = (pod.h_sgf_layers_blob != nullptr &&
+                            pod.h_sgf_layers_bytes == static_cast<size_t>(s.qsa_alloc) * sizeof(SgfLayerState))
+            ? static_cast<const SgfLayerState*>(pod.h_sgf_layers_blob)
+            : nullptr;
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            QsaState& dst = arr[static_cast<size_t>(s.qsa_ord0 + j)];
+            dst = qsrc[j];
+            if (ssrc != nullptr && ssrc[j].dev_base != nullptr) {
+                dst.sgf = qsa_register_adopted_sgf(ssrc[j]);
+            } else {
+                dst.sgf = nullptr;
+            }
+            if (adopt_global_rope && !sgf_enabled() && dst.owns_rope && dst.cos_tab != nullptr && dst.sin_tab != nullptr) {
+                strata::kernels::rope_table_set(dst.cos_tab, dst.sin_tab, (int) s.max_cells,
+                                                strata::kernels::rope_scaling());
+            }
+        }
+        s.qsa_states = arr.get();
+        adopted_qsa_storage.push_back(std::move(arr));
+    }
+    return true;
 }
 
 #if defined(STRATA_GPU_METAL)

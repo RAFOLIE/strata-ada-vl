@@ -43,6 +43,22 @@ public:
     /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
     VmmChunk unmap(int64_t i);
 
+    /// Layer 3 hot-reload handoff: detach VA + chunk table without unmapping/releasing live CUDA0 allocations.
+    void detach_for_reload(std::vector<VmmChunk>& out_chunks) {
+        out_chunks = std::move(h_);
+        h_.clear();
+        base_ = 0;
+    }
+    void adopt_for_reload(uint8_t* external_base, const VmmChunk* chunks, std::size_t n_chunks) {
+        release();
+        base_ = (unsigned long long) (uintptr_t) external_base;
+        if (chunks != nullptr && n_chunks > 0) {
+            h_.assign(chunks, chunks + n_chunks);
+        } else {
+            h_.clear();
+        }
+    }
+
 private:
     bool map_one(int64_t i, VmmChunk h);
     bool set_access(int64_t lo, int64_t hi);

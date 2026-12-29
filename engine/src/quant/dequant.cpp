@@ -629,10 +629,24 @@ void dequant_iq4_xs(const block_iq4_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
     }
 }
 
+void dequant_bf16(const void* STRATA_RESTRICT src, float* STRATA_RESTRICT y, int64_t k) {
+    assert(k >= 0);
+    const auto* bytes = static_cast<const uint8_t*>(src);
+    for (int64_t i = 0; i < k; ++i) {
+        uint16_t u16;
+        memcpy(&u16, bytes + (size_t) i * sizeof(uint16_t), sizeof(u16));
+        const uint32_t bits = ((uint32_t) u16) << 16;
+        float f;
+        memcpy(&f, &bits, sizeof(f));
+        y[i] = f;
+    }
+}
+
 }  // namespace
 
 bool can_dequant(Type t) noexcept {
     switch (t) {
+    case Type::BF16:
     case Type::Q2_0:
     case Type::Q4_0:
     case Type::Q4_1:
@@ -662,6 +676,10 @@ bool can_dequant(Type t) noexcept {
 
 bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     switch (t) {
+    case Type::BF16:
+        if (n < 0 || (n > 0 && (!src || !dst))) return false;
+        dequant_bf16(src, dst, n);
+        return true;
     case Type::Q2_0: dequant_q2_0((const block_q2_0*) src, dst, n); return true;
     case Type::Q4_0: dequant_q4_0((const block_q4_0*) src, dst, n); return true;
     case Type::Q4_1: dequant_q4_1((const block_q4_1*) src, dst, n); return true;

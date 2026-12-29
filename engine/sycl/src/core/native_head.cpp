@@ -4,6 +4,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
@@ -13,8 +14,62 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <limits>
+#include <stdexcept>
 
 namespace strata::core {
+
+bool NativeHead::type_supported(int ggml_type) noexcept {
+    return ggml_type == kGgmlTypeBf16 || strata::kernels::native_mmvq_supported(ggml_type);
+}
+
+std::size_t NativeHead::type_weight_bytes(int ggml_type, int n_in, int n_out) {
+    if (ggml_type == kGgmlTypeBf16) {
+        if (n_in <= 0 || (n_in % 2) != 0 || n_out <= 0) {
+            throw std::invalid_argument("native head BF16 requires positive even n_in and positive n_out");
+        }
+        if (static_cast<std::size_t>(n_in) > (std::numeric_limits<std::size_t>::max)() / sizeof(uint16_t)) {
+            throw std::length_error("native head BF16 row byte count overflows size_t");
+        }
+        const std::size_t row_b = static_cast<std::size_t>(n_in) * sizeof(uint16_t);
+        if (row_b > (std::numeric_limits<std::size_t>::max)() / static_cast<std::size_t>(n_out)) {
+            throw std::length_error("native head BF16 weight byte count overflows size_t");
+        }
+        return row_b * static_cast<std::size_t>(n_out);
+    }
+    return strata::kernels::native_mmvq_weight_bytes(ggml_type, n_in, n_out);
+}
+
+uint64_t NativeHead::peek_weight_bytes(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out) {
+    if (shards.empty() || n_in <= 0 || n_in > INT_MAX || (n_in % 256) != 0 || n_out > INT_MAX) {
+        return 0;
+    }
+    try {
+        const strata::GgufModel model(shards);
+        size_t at = 0;
+        const strata::TensorInfo* tensor = model.find("output.weight", &at);
+        if (!tensor || tensor->shape.size() != 2 || tensor->shape[0] != static_cast<uint64_t>(n_in)) {
+            return 0;
+        }
+        const uint64_t eff_out = n_out > 0 ? static_cast<uint64_t>(n_out) : tensor->shape[1];
+        if (eff_out == 0 || eff_out > static_cast<uint64_t>(INT_MAX) || tensor->shape[1] != eff_out) {
+            return 0;
+        }
+        if (!type_supported(static_cast<int>(tensor->type))) {
+            return 0;
+        }
+        const uint64_t bytes = static_cast<uint64_t>(
+            type_weight_bytes(static_cast<int>(tensor->type), static_cast<int>(n_in), static_cast<int>(eff_out)));
+        const strata::GgufFile& gguf = model.shard(at);
+        const uint64_t payload = gguf.file_size() - gguf.data_start();
+        if (bytes == 0 || tensor->offset > payload || bytes > payload - tensor->offset) {
+            return 0;
+        }
+        return bytes;
+    } catch (...) {
+        return 0;
+    }
+}
 
 NativeHead::~NativeHead() {
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
@@ -39,12 +94,12 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
         size_t at = 0;
         const strata::TensorInfo* tensor = model.find("output.weight", &at);
         const strata::GgufFile& gguf = model.shard(at);
-        if (!tensor || !strata::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
+        if (!tensor || !NativeHead::type_supported((int) tensor->type) || tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t bytes = NativeHead::type_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -114,7 +169,9 @@ bool NativeHead::run(const float *mixed, float *logits, void *stream,
         return false;
     }
     try {
-        if (type_ == 13) {
+        if (is_bf16()) {
+            strata::kernels::bf16_gemv_fp32_mmvf(mixed, static_cast<const uint16_t*>(weights_), logits, n_in_, n_out_, stream);
+        } else if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);

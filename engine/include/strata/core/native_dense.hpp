@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+struct StrataSubstrateContext;
+
 namespace strata::core {
 class WeightTable;
 struct WeightRef;
@@ -69,11 +71,22 @@ public:
     uint64_t allocated_bytes() const { return allocated_; }
     size_t tensor_count() const { return tensor_count_; }
 
+    /// Layer 3 (T35): Hand off persistent GPU projection allocations to strata-host.exe across DLL hot-swaps.
+    void export_to_substrate(StrataSubstrateContext* ctx, const WeightTable& table);
+    bool adopt_from_substrate(const StrataSubstrateContext* ctx, std::string& err);
+
 private:
+    bool external_owned_ = false;
     std::vector<void*> weights_;
+    std::vector<uint64_t> weight_sizes_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
     std::vector<const void*> hc_soa_keys_;   // HC Q8_0 pointers repacked in-place with STRATA_HC_SOA128=1
+    struct PackedRegInfo { const void* gguf; const void* packed; int n_in; int n_out; };
+    struct HcSoaRegInfo { const void* q8_dev; int is_up; };
+    std::vector<PackedRegInfo> packed_reg_infos_;
+    std::vector<HcSoaRegInfo> hc_soa_reg_infos_;
     void* scratch_ = nullptr;
+    uint64_t scratch_bytes_ = 0;
     uint64_t bytes_ = 0;
     size_t tensor_count_ = 0;
     uint64_t allocated_ = 0;

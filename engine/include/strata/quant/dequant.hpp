@@ -10,7 +10,7 @@
 
 namespace strata::quant {
 
-/// True for the types dequant_row() handles: Q2_0, Q4_0/1, Q5_0/1, Q8_0, MXFP4, NVFP4, Q2_K..Q6_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS.
+/// True for the types dequant_row() handles: BF16, Q2_0, Q4_0/1, Q5_0/1, Q8_0, MXFP4, NVFP4, Q2_K..Q6_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS.
 bool can_dequant(Type t) noexcept;
 
 /// n elements (a whole number of the type's blocks) of the row at `src` -> dst.  False (nothing written) for a type it does not handle.

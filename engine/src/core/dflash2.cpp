@@ -7,6 +7,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -456,7 +457,7 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     head_w_ = head_w;
     head_type_ = head_type;
     n_dvocab_ = head_rows;
-    head_row_bytes_ = (int64_t) kernels::native_mmvq_weight_bytes(head_type_, N_, 1);
+    head_row_bytes_ = (int64_t) NativeHead::type_weight_bytes(head_type_, (int) N_, 1);
     vocab_band_ = strata::spec::Df2VocabBand::from_env((int32_t) head_rows, !vocab.empty());
     midvocab_.reset();
     if (!vocab.empty()) {
@@ -515,7 +516,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
-    if (head_rows != vocab_ || kernels::native_mmvq_weight_bytes(head->type(), N_, 1) != head->row_bytes()) {
+    if (head_rows != vocab_ || NativeHead::type_weight_bytes(head->type(), (int) N_, 1) != head->row_bytes()) {
         err = "dflash2: the target head and drafter have different hidden or vocabulary sizes";
         return false;
     }
@@ -781,7 +782,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
+        const bool bf16_head = (head_type_ == NativeHead::kGgmlTypeBf16);
+        if (!bf16_head)
+            native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
         if (hs_fork) {
@@ -798,7 +801,21 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
         if (!skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-            if (use_band) {
+            if (bf16_head) {
+                if (use_band) {
+                    const uint8_t* tail_w = reinterpret_cast<const uint8_t*>(head_w_) +
+                                            (size_t) band_tail_start * (size_t) head_row_bytes_;
+                    if (band_pref > 0)
+                        kernels::bf16_gemv_fp32_mmvf_cols(fn_ + N_, static_cast<const uint16_t*>(head_w_),
+                                                          logits_, N_, band_pref, ndraft_, cs);
+                    if (band_tail_len > 0)
+                        kernels::bf16_gemv_fp32_mmvf_cols(fn_ + N_, reinterpret_cast<const uint16_t*>(tail_w),
+                                                          logits_tail, N_, band_tail_len, ndraft_, cs);
+                } else {
+                    kernels::bf16_gemv_fp32_mmvf_cols(fn_ + N_, static_cast<const uint16_t*>(head_w_),
+                                                      logits_, N_, (int) n_dvocab_, ndraft_, cs);
+                }
+            } else if (use_band) {
                 const uint8_t* tail_w = reinterpret_cast<const uint8_t*>(head_w_) +
                                         (size_t) band_tail_start * (size_t) head_row_bytes_;
                 const bool il_pref = il_on && native_mmvq_il_supported(head_type_, ndraft_, band_pref);

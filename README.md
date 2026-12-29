@@ -1,10 +1,28 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v10 / `0.1.78-rtx4090-ada-v10`, Engine dev `v12` `d39a0a690`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **fused `k=16 + token_alpha` adaptive routing & doorbell compaction**, **1M fixed-VRAM GPU-Native SGF (`--kv-mode sgf --sgf-preset agent --sgf-orbital on --sgfq on`) with `40K` lossless coding anchor, sparse rollback snapshots, anchor overlap dedup, and 3-layer `{2,5,8}` AVX2 SGFq semantic recall**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
+> **Pure C++/CUDA Engine Repository** (v11 / `0.1.78-rtx4090-ada-v11`, Engine dev `v13.4`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **3-Layer Hot-Swap Substrate (`strata-substrate.exe` + `strata-host.exe` + `strata-runtime.dll`)**, **Native `FP32xBF16` output head**, **`STRNGR01` persistent self-decaying N-gram**, **1M SGF main conversation + 8-slot Elastic concurrency**, **fused `k=16 + token_alpha` adaptive routing**, **1M fixed-VRAM GPU-Native SGF**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
 
 ---
 
-## What's New in v10 (`v0.1.78-rtx4090-ada-v10` · Engine `v12` `d39a0a690` · 1M SGF Agent + 3-Layer AVX2 SGFq, Fused `k=16` Router & 5-Domain Formal Verification)
+## What's New in v11 (`v0.1.78-rtx4090-ada-v11` · Engine `v13.4` · Hot-Swap Substrate + `STRNGR01` N-gram + Native BF16 Head + Elastic 8x)
+
+`v11` (`v13.4-bf16-native-head`, 70 pure `engine/` files added/updated over `v10 d39a0a690`) introduces the **L1/L2/L3 Hot-Swap Engine Architecture** alongside persistent N-gram speculative drafting, native BF16 output head, and 8-way Elastic concurrency:
+
+1. **L1/L2/L3 Hot-Swap Substrate Architecture (`strata-substrate.exe` / `strata-host.exe` / `strata-runtime.dll`):**
+   - **L1 (`BumpPacker` & `AdmissionLedger`):** Lockstep VRAM packing, 26-graph WDDM capture cap, `STRBAK01` `6.00 GiB` baked GPU cache, and pre-ready CUDA graph warmup.
+   - **L2 (`strata-substrate.exe`):** Win32 named shared-memory zero-copy RAM daemon (`STRSUB01` bulk DMA, double-buffered 2x4 MiB pinned ring DMA, `PrefetchVirtualMemory` ReadOnly direct DMA) surviving engine restarts.
+   - **L3 (`strata-host.exe` + `strata-runtime.dll`):** Persistent single-CUDA-context VRAM shell with `SegPool` RAII, millisecond-scale runtime DLL hot-swap, and O(1) reload.
+
+2. **`STRNGR01` Persistent Self-Decaying N-gram (`--ngram-mmap`, `--ngram-update`):**
+   - Mounts a persistent `STRNGR01` N-gram mmap table into the engine (`PersistentNgramStore` / `PersistentNgramSession`) with Win32 named-mutex safety, dual-source `SuffixDrafter` lookup, 35B-verifier rejection decay, `BGEN` passive online learning, and L3 hot-reload hygiene.
+
+3. **Native `FP32xBF16` Output Head & 8-Slot Elastic Concurrency:**
+   - Adds native `FP32xBF16` output head support (`native_head.hpp` / `bf16_native_head_test`).
+   - Supports `1M` SGF main conversation with up to `8` concurrent Elastic subagent slots (`--batch-max-context`, `--batch-kv-resident`) and direct-to-slot `BGEN` prefill.
+
+---
+
+## Previous: v10 (`v0.1.78-rtx4090-ada-v10` · Engine `v12` `d39a0a690` · 1M SGF Agent + 3-Layer AVX2 SGFq, Fused `k=16` Router & 5-Domain Formal Verification)
 
 `v10` (`d39a0a690`, 39 pure `engine/` files over `v9 8900537b7`, `+4,381 / -252` lines) preserves **100% 0-ULP default compatibility** on `--kv-mode elastic --expert-topk 8 --moe-norm-mode stock` (`248,320` FP32 logits **`0` bit diffs**) and `--sgfq off` (**`0` bit diffs** vs omitted) while maturing GPU-Native 1M SGF (`--kv-mode sgf`) from experimental WIP to a formally verified 1M coding/long-context engine alongside `sm_89` fused `k=16` MTP speedups:
 

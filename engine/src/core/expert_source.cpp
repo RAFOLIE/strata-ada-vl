@@ -60,6 +60,7 @@
 #define NOMINMAX   // std::numeric_limits<T>::max() below
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include "strata/platform/commit.hpp"   // after windows.h: it keeps WIN32_LEAN_AND_MEAN
 #else
@@ -146,6 +147,72 @@ bool pin_depends_on_reclaim(uint64_t free_now, uint64_t bytes, uint64_t reserve)
     return bytes > 0 && free_now < bytes + reserve;
 }
 
+bool is_strata_engine_exe_name(const char* name) {
+    if (name == nullptr) return false;
+#if defined(_WIN32)
+    static constexpr const char kTarget[] = "strata.exe";
+    constexpr size_t kLen = sizeof(kTarget) - 1;
+    size_t i = 0;
+    for (; i < kLen && name[i] != '\0'; ++i) {
+        unsigned char c = static_cast<unsigned char>(name[i]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (static_cast<char>(c) != kTarget[i]) return false;
+    }
+    return i == kLen && name[i] == '\0';
+#else
+    size_t len = std::strlen(name);
+    while (len > 0 && (name[len - 1] == '\n' || name[len - 1] == '\r')) --len;
+    return len == 6 && std::memcmp(name, "strata", 6) == 0;
+#endif
+}
+
+bool other_strata_engine_running() {
+#if defined(_WIN32)
+    const DWORD self = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID != self) {
+                char exe[MAX_PATH]{};
+                size_t i = 0;
+                for (; i + 1 < MAX_PATH && pe.szExeFile[i] != L'\0'; ++i) {
+                    const wchar_t wc = pe.szExeFile[i];
+                    exe[i] = (wc >= 0 && wc < 128) ? static_cast<char>(wc) : '?';
+                }
+                exe[i] = '\0';
+                if (is_strata_engine_exe_name(exe)) {
+                    found = true;
+                    break;
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+#elif defined(__linux__)
+    const long self = static_cast<long>(getpid());
+    std::error_code ec;
+    for (const auto& ent : std::filesystem::directory_iterator("/proc", ec)) {
+        if (ec) break;
+        const std::string fname = ent.path().filename().string();
+        if (fname.empty() || fname[0] < '0' || fname[0] > '9') continue;
+        char* end = nullptr;
+        const long pid = std::strtol(fname.c_str(), &end, 10);
+        if (end == fname.c_str() || *end != '\0' || pid <= 0 || pid == self) continue;
+        std::ifstream in(ent.path() / "comm");
+        std::string comm;
+        if (std::getline(in, comm) && is_strata_engine_exe_name(comm.c_str())) return true;
+    }
+    return false;
+#else
+    return false;
+#endif
+}
+
 bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
                   const std::function<bool(uint64_t&)>& sample, const std::function<void(double)>& sleep,
                   const std::function<void(double, uint64_t)>& progress, double& waited, uint64_t& available) {
@@ -160,6 +227,42 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
         sleep(step_s);
         waited += step_s;
         if (!sample(available)) return false;
+    }
+    return available >= need;
+}
+
+bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
+                  const std::function<bool(uint64_t&)>& sample, const std::function<void(double)>& sleep,
+                  const std::function<void(double, uint64_t)>& progress,
+                  const std::function<bool()>& sibling_running, double& waited, uint64_t& available) {
+    waited = 0.0;
+    if (!sample(available)) return false;
+    if (available >= need) return true;
+    if (max_wait_s <= 0.0) return false;
+    if (!sibling_running || !sibling_running()) return false;
+
+    constexpr uint64_t kGrowthThreshold = 64ull << 20;
+    uint64_t plateau_base = available;
+    int stagnant_steps = 0;
+    double next_note = 0.0;
+    while (available < need && waited < max_wait_s) {
+        if (progress && waited >= next_note) {
+            progress(waited, available);
+            next_note = waited + note_s;
+        }
+        sleep(step_s);
+        waited += step_s;
+        if (!sample(available)) return false;
+        if (available >= need) return true;
+        const bool sibling_alive = sibling_running();
+        if (available > plateau_base && (available - plateau_base) >= kGrowthThreshold) {
+            plateau_base = available;
+            stagnant_steps = 0;
+        } else {
+            ++stagnant_steps;
+        }
+        const int limit_steps = sibling_alive ? 6 : 4;
+        if (stagnant_steps >= limit_steps) break;
     }
     return available >= need;
 }
@@ -1690,11 +1793,165 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     return true;
 }
 
+bool FileExpertSource::attach_shm_substrate(const std::string& shm_name, int64_t n_layers, int64_t n_expert,
+                                            std::string& err) {
+    ShmSubstrateView v;
+    if (!v.open_readonly(shm_name, err)) return false;
+    return attach_shm_substrate_view(v, n_layers, n_expert, err);
+}
+
+bool FileExpertSource::attach_shm_substrate_view(ShmSubstrateView& view, int64_t n_layers, int64_t n_expert,
+                                                 std::string& err) {
+    close();
+    if (!view.valid()) {
+        err = "FileExpertSource: invalid ShmSubstrateView for attach";
+        return false;
+    }
+    if (n_layers <= 0 || n_expert <= 0) {
+        err = "FileExpertSource: invalid geometry for SHM substrate attach";
+        return false;
+    }
+    const auto& layout = strata::kernels::cpu::expert_layout();
+    if (layout.n_layers != n_layers || layout.n_expert != n_expert) {
+        err = "FileExpertSource: expert layout geometry mismatch for SHM substrate";
+        return false;
+    }
+    shm_view_.take_ownership_from(view);
+    const auto* hdr = shm_view_.header();
+    if ((int64_t) hdr->n_layers != n_layers || (int64_t) hdr->n_experts_per_layer != n_expert ||
+        hdr->total_experts != (uint32_t) (n_layers * n_expert)) {
+        shm_view_.close();
+        err = "FileExpertSource: SHM substrate geometry mismatch";
+        return false;
+    }
+    std::vector<uint64_t> layer_offsets((size_t) n_layers, 0), layer_blob_bytes((size_t) n_layers, 0);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const uint64_t b = layout.native ? (uint64_t) layout.bytes[(size_t) l] : (uint64_t) strata::kernels::cpu::BLOB;
+        layer_blob_bytes[(size_t) l] = b;
+        layer_offsets[(size_t) l] = layout.native ? layout.offset[(size_t) l] : (uint64_t) l * (uint64_t) n_expert * b;
+        const auto* probe = shm_view_.find_expert(l, 0);
+        if (probe == nullptr || probe->byte_len != b) {
+            shm_view_.close();
+            err = "FileExpertSource: SHM substrate blob size mismatch at layer " + std::to_string(l);
+            return false;
+        }
+    }
+    shm_attached_ = true;
+    base_ = shm_view_.experts_base();
+    mapped_bytes_ = hdr->experts_total_bytes;
+    blobs_ = n_layers * n_expert;
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    layer_offsets_ = std::move(layer_offsets);
+    layer_blob_bytes_ = std::move(layer_blob_bytes);
+    return true;
+}
+
+bool FileExpertSource::adopt_shm_substrate_external(const void* raw_base, uint64_t total_bytes, int64_t n_layers,
+                                                    int64_t n_expert, void* reg_host, void* reg_dev, uint64_t pin_start,
+                                                    uint64_t pin_len, uint32_t r_first, uint32_t r_end,
+                                                    std::string& err) {
+    close();
+    if (n_layers <= 0 || n_expert <= 0) {
+        err = "FileExpertSource: invalid geometry for external SHM adopt";
+        return false;
+    }
+    const auto& layout = strata::kernels::cpu::expert_layout();
+    if (layout.n_layers != n_layers || layout.n_expert != n_expert) {
+        err = "FileExpertSource: expert layout geometry mismatch for external SHM adopt";
+        return false;
+    }
+    if (!shm_view_.adopt_external(raw_base, total_bytes, err)) return false;
+    const auto* hdr = shm_view_.header();
+    if ((int64_t) hdr->n_layers != n_layers || (int64_t) hdr->n_experts_per_layer != n_expert ||
+        hdr->total_experts != (uint32_t) (n_layers * n_expert)) {
+        shm_view_.close();
+        err = "FileExpertSource: external SHM geometry mismatch";
+        return false;
+    }
+    std::vector<uint64_t> layer_offsets((size_t) n_layers, 0), layer_blob_bytes((size_t) n_layers, 0);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const uint64_t b = layout.native ? (uint64_t) layout.bytes[(size_t) l] : (uint64_t) strata::kernels::cpu::BLOB;
+        layer_blob_bytes[(size_t) l] = b;
+        layer_offsets[(size_t) l] = layout.native ? layout.offset[(size_t) l] : (uint64_t) l * (uint64_t) n_expert * b;
+    }
+    shm_attached_ = true;
+    shm_external_owned_ = true;
+    base_ = shm_view_.experts_base();
+    mapped_bytes_ = hdr->experts_total_bytes;
+    blobs_ = n_layers * n_expert;
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    layer_offsets_ = std::move(layer_offsets);
+    layer_blob_bytes_ = std::move(layer_blob_bytes);
+
+    complement_offsets_.assign((size_t) blobs_, kNoComplement);
+    complement_bytes_ = hdr->experts_total_bytes;
+    complement_ready_ = true;
+    complement_pinned_ = false;
+    complement_partial_ = false;
+    complement_registered_ = false;
+    complement_host_ = nullptr;
+    complement_device_ = nullptr;
+    complement_pin_limit_ = 0;
+    if (reg_host != nullptr && reg_dev != nullptr && pin_len > 0) {
+        shm_registered_ptr_ = reg_host;
+        shm_registered_dev_ = reg_dev;
+        shm_pin_start_off_ = pin_start;
+        shm_pin_len_ = pin_len;
+        shm_pin_r_first_ = r_first;
+        shm_pin_r_end_ = r_end;
+        complement_host_ = static_cast<const uint8_t*>(reg_host);
+        complement_device_ = static_cast<const uint8_t*>(reg_dev);
+        complement_pinned_ = true;
+        complement_partial_ = (r_end < hdr->total_experts);
+        complement_pin_limit_ = pin_len;
+        const auto* ranks = shm_view_.rank_table();
+        for (uint32_t r = r_first; r < r_end && r < hdr->total_experts; ++r) {
+            const size_t idx = (size_t) ranks[r].layer * (size_t) n_expert_ + (size_t) ranks[r].expert;
+            complement_offsets_[idx] = ranks[r].rel_offset - pin_start;
+        }
+    }
+    return true;
+}
+
+void FileExpertSource::export_shm_substrate(void*& out_mapping, const void*& out_base, size_t& out_bytes,
+                                            void*& out_reg_host, void*& out_reg_dev, uint64_t& out_pin_start,
+                                            uint64_t& out_pin_len, uint32_t& out_r_first, uint32_t& out_r_end) {
+    if (!shm_attached_) return;
+    uint64_t tb = 0;
+    shm_view_.release_to_external(out_mapping, out_base, tb);
+    out_bytes = static_cast<size_t>(tb);
+    out_reg_host = shm_registered_ptr_;
+    out_reg_dev = shm_registered_dev_;
+    out_pin_start = shm_pin_start_off_;
+    out_pin_len = shm_pin_len_;
+    out_r_first = shm_pin_r_first_;
+    out_r_end = shm_pin_r_end_;
+    shm_external_owned_ = true;
+}
+
 void FileExpertSource::close() {
     prefetch_end();
     ram_stop();
     io_stop();
     inputs_.clear();
+    if (!shm_external_owned_ && shm_registered_ptr_ != nullptr) {
+        (void) cudaHostUnregister(shm_registered_ptr_);
+        (void) cudaGetLastError();
+    }
+    shm_registered_ptr_ = nullptr;
+    shm_registered_dev_ = nullptr;
+    shm_pin_start_off_ = 0;
+    shm_pin_len_ = 0;
+    shm_pin_r_first_ = 0;
+    shm_pin_r_end_ = 0;
+    if (shm_attached_) {
+        if (!shm_external_owned_) shm_view_.close();
+        shm_attached_ = false;
+        shm_external_owned_ = false;
+        base_ = nullptr;
+    }
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
         else {
@@ -2866,6 +3123,10 @@ bool FileExpertSource::open_prompt_direct(std::string& why) {
 }
 
 bool FileExpertSource::set_unbuffered(uint64_t ram_bytes, std::string& why, bool force) {
+    if (shm_attached_) {
+        why = "L2 shared-RAM substrate (STRSUB01) is already resident in RAM";
+        return false;
+    }
 #if defined(_WIN32) || defined(__linux__)
     if (base_ == nullptr || paths_.empty() || !direct_.empty()) {
         why = !direct_.empty() ? "already unbuffered" : "no expert files open";
@@ -2891,6 +3152,10 @@ bool FileExpertSource::set_unbuffered(uint64_t ram_bytes, std::string& why, bool
 }
 
 bool FileExpertSource::recheck_unbuffered(std::string& why) {
+    if (shm_attached_) {
+        why = "L2 shared-RAM substrate (STRSUB01) is already resident in RAM";
+        return false;
+    }
 #if defined(_WIN32) || defined(__linux__)
     if (const char* env = std::getenv("STRATA_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0') {
         why = std::string("STRATA_UNBUFFERED_LOAD=") + env;
@@ -3953,6 +4218,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
 }
 
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
+    if (shm_attached_) return shm_view_.expert_blob(layer, expert);
     if (!role_ptr_.empty()) return nullptr;   // the GGUF in place: no contiguous blob in any file
     if (unmapped_) return nullptr;            // pp-opt: drop_mapping closed the view; read_direct reads them
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
@@ -4038,6 +4304,123 @@ bool FileExpertSource::pin_cache_complement(
         err = std::string("FileExpertSource: GPU expert cache is not ready: ") + cudaGetErrorString(sync);
         (void) cudaGetLastError();
         return false;
+    }
+
+    // Layer 2 (T34) zero-copy fast path: directly cudaHostRegisterReadOnly the tail slice of the
+    // read-only FILE_MAP_READ STRSUB01 shared mapping (0 B host allocation, 0 B host memcpy!).
+    if (shm_attached_) {
+        const auto* hdr = shm_view_.header();
+        const auto* ranks = shm_view_.rank_table();
+        const uint32_t total_exp = hdr->total_experts;
+        const int64_t keep_ceil = (lend_from_slot > 0 && lend_from_slot < cache.slots())
+            ? lend_from_slot
+            : cache.slots();
+        std::vector<uint8_t> on_gpu((size_t) blobs_, 0);
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const int32_t sl = cache.slot_of(l, e);
+                if (sl != kNotResident && sl < keep_ceil) {
+                    on_gpu[(size_t) l * (size_t) n_expert_ + (size_t) e] = 1;
+                }
+            }
+        }
+        for (const auto& p : additional_gpu_pairs) {
+            if (p.first >= 0 && p.first < n_layers_ && p.second >= 0 && p.second < n_expert_) {
+                on_gpu[(size_t) p.first * (size_t) n_expert_ + (size_t) p.second] = 1;
+            }
+        }
+        uint32_t min_miss_rank = total_exp;
+        for (uint32_t r = 0; r < total_exp; ++r) {
+            const size_t idx = (size_t) ranks[r].layer * (size_t) n_expert_ + (size_t) ranks[r].expert;
+            if (!on_gpu[idx]) {
+                min_miss_rank = r;
+                break;
+            }
+        }
+        complement_offsets_.assign((size_t) blobs_, kNoComplement);
+        complement_bytes_ = hdr->experts_total_bytes;
+        complement_ready_ = true;
+        complement_pinned_ = false;
+        complement_partial_ = false;
+        complement_registered_ = false;
+        complement_host_ = nullptr;
+        complement_device_ = nullptr;
+        complement_pin_limit_ = 0;
+
+        if (pin && min_miss_rank < total_exp) {
+            const uint64_t start_off = shm_align_down(ranks[min_miss_rank].rel_offset, STRATA_SUBSTRATE_PAGE_ALIGN);
+            const uint64_t tail_avail = hdr->experts_total_bytes > start_off ? (hdr->experts_total_bytes - start_off) : 0;
+            uint64_t want_pin = tail_avail;
+            if (budget_bytes > 0 && budget_bytes != kResidentWhatFits && budget_bytes < want_pin) {
+                want_pin = budget_bytes;
+            }
+            uint32_t r_first = total_exp, r_end = 0;
+            uint64_t pin_len = clip_pin_to_rank_boundary(ranks, total_exp, start_off, want_pin, &r_first, &r_end);
+            const uint64_t max_reg_avail = hdr->total_shm_bytes - hdr->experts_base_offset - start_off;
+            uint64_t reg_len = shm_align_up(pin_len, 4096ull);
+            if (reg_len > max_reg_avail) reg_len = max_reg_avail;
+            if (pin_len > 0 && reg_len > 0) {
+                void* host_ptr = const_cast<uint8_t*>(shm_view_.experts_base() + start_off);
+                const unsigned int reg_flags =
+                    cudaHostRegisterMapped | cudaHostRegisterPortable | cudaHostRegisterReadOnly;
+                cudaError_t re = cudaHostRegister(host_ptr, (size_t) reg_len, reg_flags);
+                if (re != cudaSuccess) {
+                    // Graceful multi-step fallback if WDDM GART budget is constrained by background apps.
+                    const uint64_t numerators[3] = {3, 2, 1};
+                    for (uint64_t num : numerators) {
+                        (void) cudaGetLastError();
+                        pin_len = clip_pin_to_rank_boundary(ranks, total_exp, start_off, (want_pin * num) / 4, &r_first, &r_end);
+                        reg_len = std::min(shm_align_up(pin_len, 4096ull), max_reg_avail);
+                        if (pin_len > 0 && reg_len > 0) {
+                            re = cudaHostRegister(host_ptr, (size_t) reg_len, reg_flags);
+                            if (re == cudaSuccess) break;
+                        }
+                    }
+                }
+                if (re == cudaSuccess && pin_len > 0) {
+                    void* dev_ptr = nullptr;
+                    if (cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0) == cudaSuccess && dev_ptr != nullptr) {
+                        shm_registered_ptr_ = host_ptr;
+                        shm_registered_dev_ = dev_ptr;
+                        shm_pin_start_off_ = start_off;
+                        shm_pin_len_ = pin_len;
+                        shm_pin_r_first_ = r_first;
+                        shm_pin_r_end_ = r_end;
+                        complement_host_ = static_cast<const uint8_t*>(host_ptr);
+                        complement_device_ = static_cast<const uint8_t*>(dev_ptr);
+                        complement_pinned_ = true;
+                        complement_partial_ = (r_end < total_exp);
+                        complement_pin_limit_ = pin_len;
+                        for (uint32_t r = r_first; r < r_end; ++r) {
+                            const size_t idx = (size_t) ranks[r].layer * (size_t) n_expert_ + (size_t) ranks[r].expert;
+                            complement_offsets_[idx] = ranks[r].rel_offset - start_off;
+                        }
+                        const double pin_ms =
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pin_t0).count();
+                        std::fprintf(stderr,
+                            "FileExpertSource: L2 SHM zero-copy attach (STRSUB01): pinned tail %.2f GiB "
+                            "[rank %u..%u of %u) via cudaHostRegisterReadOnly in %.1f ms (0 B host copy)\n",
+                            (double) pin_len / 1073741824.0, r_first, r_end, total_exp, pin_ms);
+                    } else {
+                        (void) cudaGetLastError();
+                        (void) cudaHostUnregister(host_ptr);
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr,
+                        "FileExpertSource: L2 SHM zero-copy attach (STRSUB01): serving %.2f GiB from shared RAM "
+                        "(cudaHostRegisterReadOnly skipped, 0 B host copy)\n",
+                        (double) hdr->experts_total_bytes / 1073741824.0);
+                }
+            }
+        } else {
+            const double pin_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pin_t0).count();
+            std::fprintf(stderr,
+                "FileExpertSource: L2 SHM zero-copy attach (STRSUB01): %.2f GiB all-in-RAM ready in %.1f ms (0 B host copy)\n",
+                (double) hdr->experts_total_bytes / 1073741824.0, pin_ms);
+        }
+        return true;
     }
 
     // The GPU cache's experts, and the bytes each slot's expert takes here (for the lend region below).
@@ -4852,11 +5235,16 @@ bool FileExpertSource::pin_cache_complement(
 }
 
 const uint8_t* FileExpertSource::resident_blob(size_t index) const {
+    if (shm_attached_) {
+        if (n_expert_ <= 0) return nullptr;
+        return shm_view_.expert_blob((int64_t) (index / (size_t) n_expert_), (int64_t) (index % (size_t) n_expert_));
+    }
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host;
     return detail::cache_complement_blob_or_fallback(index, complement_offsets_, complement_host_, nullptr);
 }
 
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
+    if (shm_attached_) return layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_;
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     return resident_blob(index) != nullptr;
@@ -4940,6 +5328,7 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
 }
 
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
+    if (shm_attached_) return true;  // Read-only STRSUB01 holds all 100% experts permanently; never mutate view.
     if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out) ||
         exchange_buffer(q, layer) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
@@ -4954,6 +5343,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
 }
 
 bool FileExpertSource::soft_commit_exchanges() {
+    if (shm_attached_) return true;
     if (staged_.empty()) return true;
     if (exchange_storage_.active() || !xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
         return false;
@@ -4980,6 +5370,7 @@ void FileExpertSource::fs_hold_staged(bool hold) {
 }
 
 int64_t FileExpertSource::commit_exchanges() {
+    if (shm_attached_) return 0;
     int64_t n = 0;
     fs_hold_staged(true);   // #2134: both experts' bytes move (in's place takes out's bytes, out leaves its buffer)
     for (const Exchange& x : staged_)
@@ -5198,6 +5589,7 @@ int FileExpertSource::tier_of(int64_t layer, int64_t expert) const {
 }
 
 void FileExpertSource::commit_copies() {
+    if (shm_attached_) return;
     fs_hold_staged(true);   // #2134: held until commit_flip has pointed `out` at its new place
     if (exchange_storage_.active()) return;   // STRATA_EXCHANGE_ROTATE: ownership moves in commit_flip, nothing to copy
     for (const Exchange& x : staged_) {
@@ -5210,6 +5602,7 @@ void FileExpertSource::commit_copies() {
 }
 
 int64_t FileExpertSource::commit_flip() {
+    if (shm_attached_) return 0;
     int64_t n = 0;
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
     for (const Exchange& x : staged_) {
@@ -5237,6 +5630,7 @@ int64_t FileExpertSource::commit_flip() {
 }
 
 const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) const {
+    if (shm_attached_) return shm_view_.expert_blob(layer, expert);
     if (!complement_ready_ || complement_host_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ ||
         expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -6830,25 +7224,37 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             // seconds (0 loads at once, as before this wait).  Still short after it (and after the give-back below): the caller's
             // --mmap-experts fallback (#4846) when it asked for one, otherwise the load goes on and only warns.
             double wait_s = 20.0;
+            bool wait_explicit = false;
             if (const char* w = std::getenv("STRATA_ARENA_RAM_WAIT_S"); w != nullptr && w[0] != '\0') {
                 char* end = nullptr;
                 const double v = std::strtod(w, &end);
-                if (end != w && *end == '\0' && v >= 0.0 && v <= 3600.0) wait_s = v;
+                if (end != w && *end == '\0' && v >= 0.0 && v <= 3600.0) {
+                    wait_s = v;
+                    wait_explicit = true;
+                }
             }
             double waited = 0.0;
             uint64_t avail = hm.available;
             if (wait_s > 0.0) {
-                const bool came = detail::wait_for_ram(
-                    need, wait_s, 0.25, 5.0,
-                    [](uint64_t& a) { detail::HostMemory h; if (!detail::host_available_memory(h)) return false; a = h.available; return true; },
-                    [](double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); },
-                    [&](double w, uint64_t a) {
-                        std::fprintf(stderr, "strata generate: the expert arena needs %.2f GiB of RAM%s and %.2f GiB is "
-                                             "available; waiting up to %.0f s for it (another engine still exiting?) - "
-                                             "%.0f s so far (STRATA_ARENA_RAM_WAIT_S changes this)\n",
-                                     (double) need / gib, keep_note, (double) a / gib, wait_s, w);
-                    },
-                    waited, avail);
+                const auto sample_fn = [](uint64_t& a) {
+                    detail::HostMemory h;
+                    if (!detail::host_available_memory(h)) return false;
+                    a = h.available;
+                    return true;
+                };
+                const auto sleep_fn = [](double s) {
+                    std::this_thread::sleep_for(std::chrono::duration<double>(s));
+                };
+                const auto note_fn = [&](double w, uint64_t a) {
+                    std::fprintf(stderr, "strata generate: the expert arena needs %.2f GiB of RAM%s and %.2f GiB is "
+                                         "available; waiting up to %.0f s for it (another engine still exiting?) - "
+                                         "%.0f s so far (STRATA_ARENA_RAM_WAIT_S changes this)\n",
+                                 (double) need / gib, keep_note, (double) a / gib, wait_s, w);
+                };
+                const bool came = wait_explicit
+                    ? detail::wait_for_ram(need, wait_s, 0.25, 5.0, sample_fn, sleep_fn, note_fn, waited, avail)
+                    : detail::wait_for_ram(need, wait_s, 0.25, 5.0, sample_fn, sleep_fn, note_fn,
+                                           detail::other_strata_engine_running, waited, avail);
                 if (came)
                     std::fprintf(stderr, "strata generate: %.2f GiB of RAM is available now (after %.1f s): loading the "
                                          "expert arena\n", (double) avail / gib, waited);

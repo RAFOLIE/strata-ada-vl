@@ -8,6 +8,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -446,10 +447,14 @@ bool Dflash2Drafter::record_block(std::string& err) {
             const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             df2_conv_rms_quant(mlp_, dyn_ + chalf, cstride, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
         }
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs_);   // rows 1..ndraft, the head's format
         df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs_);   // and the selector projection's
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, xqp_, xdp_);
-        native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs_);
+        if (head_type_ == NativeHead::kGgmlTypeBf16) {
+            bf16_gemv_fp32_mmvf_cols(fn_ + N_, static_cast<const uint16_t*>(head_w_), logits_, N_, (int) n_dvocab_, ndraft_, cs_);
+        } else {
+            native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs_);   // rows 1..ndraft, the head's format
+            native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs_);
+        }
         df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs_);
         df2_select(hsel_, topval_, toptok_,
                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),

@@ -228,6 +228,9 @@ struct SessionReadLimits {
     // per K/V layer (the QSA layers, then the draft): the most bytes of each part (k, v, k_scale, v_scale, pooled).
     // A layer past the end of the list is bounded by the payload only.
     std::vector<std::array<uint64_t, 5>> max_kv_bytes;
+    // SGF sparse snapshot bounds (UINT64_MAX layers = open; populated by conversation_session_read_limits).
+    uint64_t max_sgf_layers = UINT64_MAX;
+    uint64_t max_sgf_layer_bytes = uint64_t(128) << 20;
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;

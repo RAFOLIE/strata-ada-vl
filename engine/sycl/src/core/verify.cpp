@@ -2032,6 +2032,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
         bool b60_head_q8=false;
+        const bool head_bf16 = head_ != nullptr && head_->loaded() && head_->is_bf16();
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         if (mix_q8) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -2042,7 +2043,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
-                a.mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)a.q8_mixed=xq_+size_t(t)*(N/32)*36;
+                a.mixed = head_mixed_ + t * N; if(!head_bf16 && b60_gr_q8_requested() && T==1)a.q8_mixed=xq_+size_t(t)*(N/32)*36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         }
@@ -2060,7 +2061,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 a.lo = lo_ + t * g.hc_lr;
                 a.rs = rs_ + t * HC;
                 a.inject_out = head_inj_;
-                a.mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)a.q8_mixed=xq_+size_t(t)*(N/32)*36;
+                a.mixed = head_mixed_ + t * N; if(!head_bf16 && b60_gr_q8_requested() && T==1)a.q8_mixed=xq_+size_t(t)*(N/32)*36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_enabled() && head_ != nullptr && head_->loaded()) {
@@ -2075,7 +2076,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 fa[t].R = Rt(t); fa[t].R_out = Rt(t); fa[t].apply = false;
                 fa[t].w_norm = (const float*) hn->data; fa[t].w_down = (const uint16_t*) hd->data;
                 fa[t].w_up = (const uint16_t*) hu->data; fa[t].eps = EPS;
-                fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+                fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = head_mixed_ + t * N; if(!head_bf16 && b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else {
@@ -2092,8 +2093,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         }
         if (head_ != nullptr && head_->loaded()) {
             try {
-                if(!b60_head_q8)native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                if (head_bf16) {
+                    bf16_gemv_fp32_mmvf_cols(head_mixed_, static_cast<const uint16_t*>(head_->weights()),
+                                             head_logits_, (int) N, (int) n_vocab_, T, cs);
+                } else {
+                    if(!b60_head_q8)native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
+                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;

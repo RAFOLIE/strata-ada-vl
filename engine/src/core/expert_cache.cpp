@@ -1,5 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
+#include "strata/abi/runtime_abi.h"
 #include "strata/core/expert_cache_refuse.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
@@ -744,7 +745,11 @@ void ExpertCache::close() {
 #endif
     off_.clear();
     guard_ = 0;
-    if (!segs_.empty()) {
+    if (external_owned_) {
+        vmm_.reset();
+        base_ = nullptr;
+        external_owned_ = false;
+    } else if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {
         vmm_.reset();   // unmaps and frees every chunk it still holds
@@ -764,6 +769,59 @@ void ExpertCache::close() {
     admitted_ = 0;
     sealed_ = false;
     layer_next_.clear();
+}
+
+void ExpertCache::detach_vmm_for_reload(std::vector<VmmChunk>& out_chunks) {
+    out_chunks.clear();
+    if (vmm_) {
+        vmm_->detach_for_reload(out_chunks);
+        vmm_.reset();
+    }
+    external_owned_ = true;
+}
+
+bool ExpertCache::adopt_external(uint8_t* external_base, const uint64_t* slot_offsets, int64_t n_slots,
+                                 int64_t live_slots, int64_t n_layers, int64_t n_expert, int64_t uniform_blob,
+                                 int64_t guard, const StrataExpertSlotTag* tags, uint32_t& out_inherited,
+                                 const VmmChunk* vmm_chunks, std::size_t n_vmm_chunks) {
+    close();
+    out_inherited = 0;
+    if (external_base == nullptr || n_slots <= 0 || n_layers <= 0 || n_expert <= 0) return false;
+    base_ = external_base;
+    if (vmm_chunks != nullptr && n_vmm_chunks > 0) {
+        auto r = std::make_unique<VmmRange>();
+        r->adopt_for_reload(external_base, vmm_chunks, n_vmm_chunks);
+        vmm_ = std::move(r);
+        external_owned_ = false;
+    } else {
+        external_owned_ = true;
+    }
+    slots_ = n_slots;
+    live_slots_ = live_slots > 0 && live_slots <= n_slots ? live_slots : n_slots;
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    blob_ = uniform_blob;
+    guard_ = guard;
+    if (slot_offsets != nullptr) {
+        off_.assign(slot_offsets, slot_offsets + (size_t) n_slots + 1);
+    }
+    residency_.assign((size_t) (n_layers * n_expert), kNotResident);
+    int64_t max_used_slot = -1;
+    if (tags != nullptr) {
+        for (int64_t s = 0; s < live_slots_; ++s) {
+            const int16_t l = tags[s].layer;
+            const int16_t e = tags[s].expert;
+            if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) {
+                residency_[(size_t) l * (size_t) n_expert + (size_t) e] = (int32_t) s;
+                if (s > max_used_slot) max_used_slot = s;
+                ++out_inherited;
+            }
+        }
+    }
+    next_free_ = max_used_slot + 1;
+    admitted_ = out_inherited;
+    fills_ = out_inherited;
+    return true;
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is

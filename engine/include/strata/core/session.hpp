@@ -25,6 +25,9 @@
 #include <string>
 #include <vector>
 
+struct StrataSessionPod;
+struct StrataSubstrateContext;
+
 namespace strata::core {
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
@@ -117,6 +120,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
+/// Layer 3 (T35): Export/adopt a live SessionState (VRAM sbuf + QsaState + SgfLayerState + KvHostPools) across
+/// strata-runtime.dll hot-swaps with zero VRAM reallocation and zero SGF/GDN state loss.
+bool session_export_pod(const SessionState& s, void* d_sbuf, uint64_t d_sbuf_bytes,
+                        StrataSubstrateContext* ctx, StrataSessionPod& out);
+bool session_adopt_pod(const StrataSessionPod& pod, const ModelGeometry& g, SessionState& s,
+                       bool adopt_global_rope = true);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

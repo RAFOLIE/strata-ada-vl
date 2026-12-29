@@ -28,6 +28,7 @@
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/verify_bitplane_state.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -178,6 +179,11 @@ public:
     /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
     /// keep the capture on first use (true, nothing done).
     bool prepare(int T, bool& no_vram, std::string& err);
+    /// Layer 1 (T39): Pre-capture both greedy (sel_long_=0) and sampled/penalty full_head (sel_long_=2) Solo
+    /// verify variants plus the solo commit graph so Turn 1/2 never lazily capture additional 40-layer graphs.
+    bool prepare_all_variants(int T, bool& no_vram, std::string& err);
+    /// Layer 2/1 (T38): Pure capture + upload of a batch verify window graph (and its commit graph) without running kernels.
+    bool prepare_batch(const int* rows, int S, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
@@ -558,10 +564,33 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
+    /// Layer 1 (T33): Clear transient counters and active-window state after pre-READY eager CUDA Graph warmup
+    /// while preserving all captured Solo and Batch graphs and their per-graph bitplane flags.
+    void reset_warmup_transient_state() {
+        ms_wait = 0.0;
+        ms_pool = 0.0;
+        ms_host = 0.0;
+        ms_commit = 0.0;
+        windows = 0;
+        spec_windows = 0;
+        nf_row_ = -1;
+        nf_pos_ = -1;
+        nf_mask_ = 0;
+        last_t_ = 0;
+        last_batch_ = false;
+        last_rec_bitplane_ = false;
+        split_logits_materialized_ = false;
+        bp_state_.select_explicit(false);
+        if (next_) next_->reset_warmup_transient_state();
+    }
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
     /// STRATA_VERIFY_PROFILE: the same stage split, one line per window size T (bench: with STRATA_SPEC_T_CYCLE). Resets.
+    /// T31: When main session is SGF and Elastic batch slots are enabled, call before init() with slot_max_ctx
+    /// so Verifier allocates the Elastic QSA selection/attention workspace alongside the SGF main session.
+    void set_batch_max_cells(int64_t cells) { batch_max_cells_ = cells > 0 ? cells : 0; }
+
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
@@ -571,6 +600,7 @@ private:
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    int64_t batch_max_cells_ = 0;          ///< T31: Elastic batch slot max_cells when main session is SGF
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
@@ -716,7 +746,8 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_ = false;     ///< current record_window ran vhead_bitplane_argmax directly into m_out_
+    bool last_rec_bitplane_ = false;      ///< most recent record_window ran vhead_bitplane_argmax directly into m_out_
+    VerifyBitplaneState bp_state_;        ///< per-captured-graph bit-plane state (#10774)
     static constexpr int kGraphVarCount = 4;   ///< bit 0: long-context QSA select; bit 1: full-logits in-graph head
     int graph_variant(int64_t pos0, int T) const;
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when bitplane skipped it

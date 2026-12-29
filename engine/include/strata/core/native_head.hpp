@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+struct StrataSubstrateContext;
+
 namespace strata::kernels {
 struct BitplaneHeadHandle;
 }
@@ -18,6 +20,12 @@ namespace strata::core {
 /// tensor is read from the shard that holds it.
 class NativeHead {
 public:
+    static constexpr int kGgmlTypeBf16 = 30;
+
+    static bool type_supported(int ggml_type) noexcept;
+    static std::size_t type_weight_bytes(int ggml_type, int n_in, int n_out);
+    static uint64_t peek_weight_bytes(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out = 0);
+
     NativeHead() = default;
     ~NativeHead();
     NativeHead(const NativeHead&) = delete;
@@ -36,6 +44,7 @@ public:
     const void* weights() const { return weights_; }
     const void* scratch() const { return scratch_; }   ///< the activation scratch the head's GEMV reads (captured with the weights)
     int type() const { return type_; }
+    bool is_bf16() const noexcept { return type_ == kGgmlTypeBf16; }
     /// The device whose memory holds the weights (the one current when `load` ran; -1 before).
     int device() const { return device_; }
     /// Bytes of one vocabulary row.
@@ -61,7 +70,12 @@ public:
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
 
+    /// Layer 3 (T35): Hand off persistent LM head weights across strata-runtime.dll hot-swaps.
+    void export_to_substrate(StrataSubstrateContext* ctx);
+    bool adopt_from_substrate(const StrataSubstrateContext* ctx, std::string& err);
+
 private:
+    bool external_owned_ = false;
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
@@ -104,7 +118,12 @@ public:
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
 
+    /// Layer 3 (T35): Hand off persistent embedding table across strata-runtime.dll hot-swaps.
+    void export_to_substrate(StrataSubstrateContext* ctx);
+    bool adopt_from_substrate(const StrataSubstrateContext* ctx);
+
 private:
+    bool external_owned_ = false;
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;

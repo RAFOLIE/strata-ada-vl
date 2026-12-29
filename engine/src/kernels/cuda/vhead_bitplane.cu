@@ -2361,6 +2361,42 @@ BitplaneHeadHandle* vhead_bitplane_create_inplace(int ggml_type, void* d_weights
     return h;
 }
 
+BitplaneHeadHandle* vhead_bitplane_adopt_inplace(int ggml_type, void* d_weights, int n_in, int n_out) {
+    if (!vhead_bitplane_supported() || ggml_type != kTypeQ8_0 || d_weights == nullptr ||
+        n_in <= 0 || n_out <= 0 || (n_in & 255) != 0 || (n_out & 15) != 0)
+        return nullptr;
+
+    const int n_tiles = n_out >> 4;
+    const int nb32 = n_in >> 5;
+    const size_t hi_bytes = (size_t) n_tiles * (size_t) nb32 * 32u * sizeof(uint2);
+    const size_t lo_bytes = hi_bytes;
+    const size_t d_bytes = (size_t) n_tiles * (size_t) nb32 * 16u * sizeof(uint16_t);
+    const size_t total_w_bytes = (size_t) n_out * (size_t) nb32 * 34u;
+    if (hi_bytes + lo_bytes + d_bytes != total_w_bytes) return nullptr;
+
+    auto* h = new BitplaneHeadHandle();
+    h->type = ggml_type;
+    h->n_in = n_in;
+    h->n_out = n_out;
+    h->n_tiles = n_tiles;
+    h->nb32 = nb32;
+    h->inplace = true;
+    h->raw_w = d_weights;
+
+    uint8_t* const base = reinterpret_cast<uint8_t*>(d_weights);
+    h->hi_tiled = reinterpret_cast<uint2*>(base);
+    h->lo_tiled = reinterpret_cast<uint2*>(base + hi_bytes);
+    h->d_tiled = reinterpret_cast<uint16_t*>(base + hi_bytes + lo_bytes);
+
+    size_t scratch_bytes = 0;
+    if (!alloc_common_scratch(h, scratch_bytes)) {
+        vhead_bitplane_destroy(h);
+        return nullptr;
+    }
+    h->total_bytes = scratch_bytes;
+    return h;
+}
+
 bool vhead_bitplane_is_inplace(const BitplaneHeadHandle* h) {
     return h != nullptr && h->inplace;
 }

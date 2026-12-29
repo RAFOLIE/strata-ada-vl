@@ -57,6 +57,9 @@ namespace strata::prefill {
 /// library loads (about 2.5 s on an R9700); once per device, later calls wait for the first and return.  Safe to call from a
 /// thread before the expert arena loads.  STRATA_PREFILL_WARM=0 makes it a no-op.  Nothing on CUDA / SYCL.
 void warm_gemm_libraries(int device);
+/// Layer 3 (L3-GAP04): Mark `device`'s GEMM libraries as already resident in the persistent CUDA0 primary context
+/// so Prefill::init skips redundant ~120 ms warm_gemm_libraries on strata-runtime.dll hot-reloads.
+void mark_gemm_libraries_warmed(int device);
 
 
 class Prefill {
@@ -73,6 +76,24 @@ public:
     ~Prefill();
     Prefill(const Prefill&) = delete;
     Prefill& operator=(const Prefill&) = delete;
+
+    /// T31: Register an Elastic batch slot template session before bytes_needed() / init() when the primary
+    /// session is SGF so Prefill allocates Elastic selection & KV-streaming staging workspaces for direct-to-slot BGEN.
+    static void set_batch_slot_template(const core::SessionState* slot0);
+
+    /// T31: Temporarily bind Prefill to another SessionState (e.g. an Elastic batch slot) with stream sync.
+    core::SessionState* bind_session(core::SessionState* target);
+
+    class SessionBindScope {
+    public:
+        SessionBindScope(Prefill& pf, core::SessionState* target) : pf_(pf), prev_(pf.bind_session(target)) {}
+        ~SessionBindScope() { (void) pf_.bind_session(prev_); }
+        SessionBindScope(const SessionBindScope&) = delete;
+        SessionBindScope& operator=(const SessionBindScope&) = delete;
+    private:
+        Prefill& pf_;
+        core::SessionState* prev_;
+    };
 
     /// Frees every buffer, stream and event `init` made (as the destructor does) and starts over empty, so `init` can
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the

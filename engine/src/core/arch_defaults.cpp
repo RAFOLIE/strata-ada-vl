@@ -255,14 +255,14 @@ std::vector<std::pair<std::string, std::string>> parallel_default_env(const char
     return parallel_stack_table();
 }
 
-std::vector<std::pair<std::string, std::string>> parallel_default_env_cuda(bool linux_cuda, int batch_slots) {
-    if (!linux_cuda || batch_slots < 2) return {};
+std::vector<std::pair<std::string, std::string>> parallel_default_env_cuda(bool cuda_host, int batch_slots) {
+    if (!cuda_host || batch_slots < 2) return {};
     return parallel_stack_table();
 }
 
-std::vector<std::string> apply_parallel_defaults_cuda(bool linux_cuda, int batch_slots) {
+std::vector<std::string> apply_parallel_defaults_cuda(bool cuda_host, int batch_slots) {
     std::vector<std::string> set;
-    for (const auto& kv : parallel_default_env_cuda(linux_cuda, batch_slots)) {
+    for (const auto& kv : parallel_default_env_cuda(cuda_host, batch_slots)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
         set_default(kv);
         set.push_back(kv.first);

@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/abi/runtime_abi.h"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/per_device_flag.hpp"
@@ -341,6 +342,7 @@ MtpDrafter::~MtpDrafter() {
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
+    qsa_state_release_host(st_);
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
@@ -399,6 +401,7 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
         q4_off_.push_back({t->name, off});
     }
     if (cudaMalloc((void**) &dense4_, (size_t) total) != cudaSuccess) { err = "mtp: the Q4_0 projections do not fit"; return false; }
+    dense4_bytes_ = total;
     cudaMemcpy(dense4_, host.data(), (size_t) total, cudaMemcpyHostToDevice);
     vram_ += total;
     std::fprintf(stderr, "strata mtp: --mtp-q4: %zu projections as Q4_0 (%.1f MiB)\n", plan.size(), (double) total / 1048576.0);
@@ -440,6 +443,7 @@ bool MtpDrafter::make_q4_head(std::string& err) {
         if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: writing the draft head"; return false; }
     }
     dhead_type_ = GGML_Q4_0;
+    dhead_bytes_ = (uint64_t) dst.size();
     std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB read per step, was %.1f)\n",
                  (long long) n_dvocab_, (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);
     return true;
@@ -538,6 +542,35 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
         }
         std::vector<uint8_t> blob;
+        const bool adopt_ext_mtp = (ext_substrate_ != nullptr && ext_substrate_->mtp_initialized != 0 &&
+                                    ext_substrate_->d_mtp_dense != nullptr && ext_substrate_->d_mtp_experts != nullptr);
+        if (adopt_ext_mtp) {
+            dense_ = static_cast<uint8_t*>(ext_substrate_->d_mtp_dense);
+            dense4_ = static_cast<uint8_t*>(ext_substrate_->d_mtp_dense4);
+            dense_bytes_ = ext_substrate_->mtp_dense_bytes;
+            dense4_bytes_ = ext_substrate_->mtp_dense4_bytes;
+            owns_weights_ = false;
+            vram_ += ext_substrate_->mtp_vram_bytes;
+            if (ext_substrate_->h_mtp_tensors != nullptr && ext_substrate_->n_mtp_tensors > 0) {
+                tensors_.clear();
+                q4_off_.clear();
+                for (uint32_t ti = 0; ti < ext_substrate_->n_mtp_tensors; ++ti) {
+                    const auto& tp = ext_substrate_->h_mtp_tensors[ti];
+                    if (tp.type == 2) {
+                        q4_off_.emplace_back(std::string(tp.name), tp.offset);
+                    } else {
+                        Tensor t;
+                        t.name = tp.name;
+                        t.kind = tp.type == 0 ? "f32" : (tp.type == 30 ? "bf16" : "q8_0");
+                        t.rows = tp.ne1;
+                        t.cols = tp.ne0;
+                        t.off = tp.offset;
+                        t.bytes = tp.bytes;
+                        tensors_.push_back(std::move(t));
+                    }
+                }
+            }
+        } else {
         if (!read_file(rt_dir + "/dense.bin", blob, dense_trim)) { err = "mtp: cannot read dense.bin"; return false; }
         const bool trim_q8 = q4_ && [] {
             const char* v = std::getenv("STRATA_MTP_TRIM_Q8");
@@ -585,6 +618,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 return false;
             }
             cudaMemcpy(dense_, compact.data(), compact.size(), cudaMemcpyHostToDevice);
+            dense_bytes_ = (uint64_t) compact.size();
             vram_ += compact.size();
             std::fprintf(stderr, "strata mtp: STRATA_MTP_TRIM_Q8=1: dropped shadowed Q8_0 projections from dense_ (%.1f MiB vs %.1f MiB, saved %.1f MiB VRAM)\n",
                          (double) compact.size() / 1048576.0, (double) blob.size() / 1048576.0,
@@ -600,8 +634,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 return false;
             }
             cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+            dense_bytes_ = (uint64_t) blob.size();
             vram_ += blob.size();
             if (q4_ && !make_q4_dense(blob, err)) return false;
+        }
         }
     }
 #if defined(STRATA_HAVE_Q4S)
@@ -687,7 +723,19 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
         }
 #if defined(STRATA_HAVE_Q4S)
-        if (q4s_experts_) {
+        const bool adopt_ext_exp = (ext_substrate_ != nullptr && ext_substrate_->mtp_initialized != 0 &&
+                                    ext_substrate_->d_mtp_experts != nullptr);
+        if (adopt_ext_exp) {
+            experts_ = static_cast<uint8_t*>(ext_substrate_->d_mtp_experts);
+            experts_total_bytes_ = ext_substrate_->mtp_experts_total_bytes;
+            if (ext_substrate_->mtp_native_experts != 0) {
+                native_experts_ = true;
+                expert_layout_ = strata::kernels::native_expert_layout(
+                    ext_substrate_->mtp_gu_type, ext_substrate_->mtp_d_type, g.n_embd, g.n_ff);
+                expert_blob_bytes_ = ext_substrate_->mtp_experts_bytes;
+            }
+            owns_weights_ = false;
+        } else if (q4s_experts_) {
             strata::artifact::StrataFileReader sr;
             std::string serr;
             if (!sr.open(strata_file, serr)) {
@@ -943,7 +991,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
     if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
     const auto& primary = ss.qsa_states[ss.qsa_primary()];
-    if (qsa_state_init(g, max_cells, state_arena_, st_, &primary, ring, primary.host_cells) == 0) {
+    if (qsa_state_init(g, max_cells, state_arena_, st_, &primary, ring, (ring > 0 ? 0 : primary.host_cells)) == 0) {
         if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
         std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
         cudaGetLastError();
@@ -956,8 +1004,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
-    qsa_state_zero(st_, g, nullptr);
-    cudaDeviceSynchronize();
+    qsa_state_zero(st_, g, cs_);
+    if (cs_) cudaStreamSynchronize(cs_);
+    else cudaDeviceSynchronize();
     vram_ += sb;
 
     // ---- buffers
@@ -1424,6 +1473,59 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 }
 }  // namespace
 
+void MtpDrafter::export_to_substrate(StrataSubstrateContext* ctx) {
+    if (ctx == nullptr || dense_ == nullptr || experts_ == nullptr) return;
+    ctx->d_mtp_dense = dense_;
+    ctx->d_mtp_dense4 = dense4_;
+    ctx->d_mtp_experts = experts_;
+    ctx->d_mtp_dhead = dhead_;
+    ctx->d_mtp_dvocab = dvocab_;
+    ctx->mtp_n_dvocab = n_dvocab_;
+    ctx->mtp_dhead_type = dhead_type_;
+    ctx->mtp_vram_bytes = vram_;
+    ctx->mtp_dense_bytes = dense_bytes_;
+    ctx->mtp_dense4_bytes = dense4_bytes_;
+    ctx->mtp_experts_total_bytes = experts_total_bytes_ > 0
+        ? experts_total_bytes_ : (g_ != nullptr ? (uint64_t) g_->n_expert * expert_blob_bytes_ : 0ull);
+    ctx->mtp_dhead_bytes = dhead_bytes_ > 0
+        ? dhead_bytes_ : (dhead_ != nullptr && head_ != nullptr ? (uint64_t) n_dvocab_ * head_->row_bytes() : 0ull);
+    ctx->mtp_experts_bytes = expert_blob_bytes_;
+    ctx->mtp_native_experts = native_experts_ ? 1 : 0;
+    ctx->mtp_gu_type = expert_layout_.gu_type;
+    ctx->mtp_d_type = expert_layout_.d_type;
+    ctx->mtp_q4_head = q4_head_ ? 1 : 0;
+    const size_t total_t = tensors_.size() + q4_off_.size();
+    if (total_t > 0 && ctx->host_alloc != nullptr) {
+        auto* arr = static_cast<StrataMtpTensorPod*>(
+            ctx->host_alloc(ctx->host_opaque, total_t * sizeof(StrataMtpTensorPod)));
+        if (arr != nullptr) {
+            std::memset(arr, 0, total_t * sizeof(StrataMtpTensorPod));
+            size_t k = 0;
+            for (const auto& t : tensors_) {
+                std::snprintf(arr[k].name, sizeof arr[k].name, "%s", t.name.c_str());
+                arr[k].offset = t.off;
+                arr[k].bytes = t.bytes;
+                arr[k].type = t.kind == "f32" ? 0 : (t.kind == "bf16" ? 30 : 8);
+                arr[k].ne0 = (int32_t) t.cols;
+                arr[k].ne1 = (int32_t) t.rows;
+                ++k;
+            }
+            for (const auto& q : q4_off_) {
+                std::snprintf(arr[k].name, sizeof arr[k].name, "%s", q.first.c_str());
+                arr[k].offset = q.second;
+                arr[k].bytes = 0;
+                arr[k].type = 2;  // Q4_0 projection in dense4_
+                ++k;
+            }
+            ctx->h_mtp_tensors = arr;
+            ctx->n_mtp_tensors = static_cast<uint32_t>(total_t);
+        }
+    }
+    ctx->mtp_initialized = 1;
+    owns_weights_ = false;
+    owns_draft_head_ = false;
+}
+
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
                       const MtpDrafter* shared) {
 #if defined(STRATA_GPU_METAL)
@@ -1453,6 +1555,19 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dhead_type_ = shared->dhead_type_;   // the subset's type (the main head's, or Q4_0): -1 failed every --batch-mtp step
         dvocab_ = shared->dvocab_;
         n_dvocab_ = shared->n_dvocab_;
+        owns_draft_head_ = false;
+    } else if (ext_substrate_ != nullptr && ext_substrate_->mtp_initialized != 0 &&
+               ext_substrate_->d_mtp_dhead != nullptr && ext_substrate_->d_mtp_dvocab != nullptr) {
+        dhead_ = static_cast<uint8_t*>(ext_substrate_->d_mtp_dhead);
+        dhead_type_ = ext_substrate_->mtp_dhead_type;
+        dhead_bytes_ = ext_substrate_->mtp_dhead_bytes;
+        dvocab_ = ext_substrate_->d_mtp_dvocab;
+        n_dvocab_ = ext_substrate_->mtp_n_dvocab;
+        dhead_plain_ = (ext_substrate_->mtp_q4_head == 0);
+        if (n_dvocab_ > 0) {
+            dvocab_host_.resize((size_t) n_dvocab_);
+            (void) cudaMemcpy(dvocab_host_.data(), dvocab_, (size_t) n_dvocab_ * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        }
         owns_draft_head_ = false;
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
@@ -2055,7 +2170,19 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             }
         };
 #if defined(STRATA_HAVE_Q4S)
-        if (q4s_experts_) {
+        const bool adopt_ext_exp = (ext_substrate_ != nullptr && ext_substrate_->mtp_initialized != 0 &&
+                                    ext_substrate_->d_mtp_experts != nullptr);
+        if (adopt_ext_exp) {
+            experts_ = static_cast<uint8_t*>(ext_substrate_->d_mtp_experts);
+            experts_total_bytes_ = ext_substrate_->mtp_experts_total_bytes;
+            if (ext_substrate_->mtp_native_experts != 0) {
+                native_experts_ = true;
+                expert_layout_ = strata::kernels::native_expert_layout(
+                    ext_substrate_->mtp_gu_type, ext_substrate_->mtp_d_type, g.n_embd, g.n_ff);
+                expert_blob_bytes_ = ext_substrate_->mtp_experts_bytes;
+            }
+            owns_weights_ = false;
+        } else if (q4s_experts_) {
             build_groups((int64_t) expert_blob_bytes_);
             strata::kernels::q4s_fwht128(mixed_, q4s_xr_, T, (int) N, cs);
             strata::kernels::q4s_expert_grouped(gp, gs_arr, gn, edst, etok,
@@ -2104,6 +2231,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
         g_mp.stamp(12, cs);
         // ---- the final mixer and the main model's head
+        const bool sub = dhead_ != nullptr;
+        const int eff_head_type = sub ? dhead_type_ : head_->type();
+        const bool bf16_dhead = (eff_head_type == NativeHead::kGgmlTypeBf16);
         bool q8_head = false;
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -2116,7 +2246,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc && !bf16_dhead) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
@@ -2128,7 +2258,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc && !bf16_dhead) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
@@ -2139,11 +2269,16 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                         sample_ + t * N, dummy_inj_, cs);
         }
         g_mp.stamp(13, cs);
-        if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-        const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        if (bf16_dhead) {
+            strata::kernels::bf16_gemv_fp32_mmvf_cols(
+                sample_, static_cast<const uint16_t*>(sub ? (const void*) dhead_ : head_->weights()),
+                head_logits_, N, nv, T, cs);
+        } else {
+            if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+            native_mmvq(eff_head_type, sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                        (int) nv, T, cs);
+        }
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
@@ -2804,6 +2939,22 @@ bool MtpDrafter::prepare_chain(std::string& err) {
     return true;
 }
 
+bool MtpDrafter::prepare_all_graphs(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) err;
+    return true;
+#else
+    const OnDevice on_device(device_);
+    if (dense_ == nullptr || head_ == nullptr || head_logits_ == nullptr) return true;
+    if (!prepare_prefill(err)) return false;
+    for (int T = 1; T <= max_t_; ++T)
+        if (!capture_round(T, false, err)) return false;
+    for (int j = 1; j <= max_t_ - 2; ++j)
+        if (!capture_step(j, false, err)) return false;
+    return true;
+#endif
+}
+
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
                               int n_out, int n_early, std::string& err) {
     const OnDevice on_device(device_);
@@ -3357,6 +3508,9 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         }
 
         // ---- final mixer + batched draft head (1x lm_head weight read for all T slots)
+        const bool sub = dhead_ != nullptr;
+        const int eff_head_type = sub ? dhead_type_ : head_->type();
+        const bool bf16_dhead = (eff_head_type == NativeHead::kGgmlTypeBf16);
         bool q8_head = false;
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -3369,7 +3523,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = bm_dummy_inj_ + t * HC; fa[t].mixed = sample_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc && !bf16_dhead) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
@@ -3380,7 +3534,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc && !bf16_dhead) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
@@ -3390,11 +3544,16 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                         bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
                         sample_ + t * N, bm_dummy_inj_ + t * HC, cs);
         }
-        if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-        const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        if (bf16_dhead) {
+            strata::kernels::bf16_gemv_fp32_mmvf_cols(
+                sample_, static_cast<const uint16_t*>(sub ? (const void*) dhead_ : head_->weights()),
+                head_logits_, N, nv, T, cs);
+        } else {
+            if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+            native_mmvq(eff_head_type, sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                        (int) nv, T, cs);
+        }
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
         } else {

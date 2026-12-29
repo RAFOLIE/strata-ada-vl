@@ -58,6 +58,10 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
 /// On failure returns nullptr and leaves `d_weights` completely untouched.
 BitplaneHeadHandle* vhead_bitplane_create_inplace(int ggml_type, void* d_weights, int n_in, int n_out);
 
+/// Layer 3 (T35): Adopt an already-repacked in-place Q8_0 bit-plane weight buffer across DLL hot-swap
+/// without re-running the in-place repack kernel (allocates only the transient ~5 MiB scratch handle).
+BitplaneHeadHandle* vhead_bitplane_adopt_inplace(int ggml_type, void* d_weights, int n_in, int n_out);
+
 /// True when `h` uses the in-place partitioned Q8_0 layout inside the caller's weight buffer.
 bool vhead_bitplane_is_inplace(const BitplaneHeadHandle* h);
 

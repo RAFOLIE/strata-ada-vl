@@ -30,6 +30,8 @@
 
 #include "strata/core/vmm.hpp"
 
+struct StrataExpertSlotTag;
+
 namespace strata::core {
 
 /// Where one expert's VRAM lives, or -1.  `int32_t` and not a bool because the slot index is what the kernel
@@ -102,6 +104,18 @@ public:
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
 
+    /// Layer 3 (T35): External VRAM ownership handoff across strata-runtime.dll hot-swaps.
+    /// When external_owned is true, close() detaches without freeing the persistent GPU slab.
+    void set_external_owned(bool ext) { external_owned_ = ext; }
+    bool external_owned() const { return external_owned_; }
+    uint8_t* raw_base() const { return base_; }
+    int64_t uniform_blob_bytes() const { return blob_; }
+    bool adopt_external(uint8_t* external_base, const uint64_t* slot_offsets, int64_t n_slots, int64_t live_slots,
+                        int64_t n_layers, int64_t n_expert, int64_t uniform_blob, int64_t guard,
+                        const StrataExpertSlotTag* tags, uint32_t& out_inherited,
+                        const VmmChunk* vmm_chunks = nullptr, std::size_t n_vmm_chunks = 0);
+    void detach_vmm_for_reload(std::vector<VmmChunk>& out_chunks);
+
     bool valid() const { return base_ != nullptr; }
     /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back (#533) - then the ones wholly
     /// inside the VRAM still backed, always a prefix.  The prompt path's loan (the last slots) and every report
@@ -158,6 +172,7 @@ public:
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
+    void record_bulk_fills(int64_t n) { fills_ += n; }
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
@@ -296,6 +311,7 @@ private:
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
+    bool external_owned_ = false;       ///< Layer 3 (T35): persistent host-owned VRAM slab; do not cudaFree on unload
 };
 
 }  // namespace strata::core

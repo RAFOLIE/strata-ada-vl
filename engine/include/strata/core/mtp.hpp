@@ -34,6 +34,8 @@
 #include <string>
 #include <vector>
 
+struct StrataSubstrateContext;
+
 namespace strata::core {
 
 // The drafter keeps one captured graph per window width T (1..max_t_) and per draft step j. max_t_ is at most
@@ -53,6 +55,9 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (Q2_0) or ~1.6 GB (Q4_0 / IQ4_NL).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
+    /// Layer 3 (T35): Persistent MTP weights & draft head handoff across strata-runtime.dll hot-swaps.
+    void set_external_substrate(StrataSubstrateContext* ctx) { ext_substrate_ = ctx; }
+    void export_to_substrate(StrataSubstrateContext* ctx);
     /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: `base_mib` (1000 MiB) assumes
     /// Flash-Next's 512 S2 experts (~675 MiB) plus dense/KV overhead, and scales up only when `experts.bin` exceeds
     /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
@@ -132,6 +137,9 @@ public:
     const QsaState& kv_state() const { return st_; }
     bool grow_host_kv(const ModelGeometry& g, int64_t cells, bool* no_memory) {
         return qsa_grow_host(st_, g, cells, no_memory);
+    }
+    bool shrink_host_kv(const ModelGeometry& g, int64_t floor_cells) {
+        return qsa_shrink_host(st_, g, floor_cells);
     }
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
@@ -229,6 +237,9 @@ public:
     void set_source_R(const float* rows) { src_R_ = rows; }
     /// Capture the round graphs for T = 1..max_t and every step graph now (a capture syncs the drafter's stream).
     bool prepare_chain(std::string& err);
+    /// Layer 1 (T37): Pure stream capture of all prefill, round (1..max_t), and step graphs before READY
+    /// (works regardless of force_on_ and performs zero VRAM session writes).
+    bool prepare_all_graphs(std::string& err);
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
@@ -261,6 +272,15 @@ public:
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
     QsaState& kv_state_rw() { return st_; }
+    /// Layer 1 (T37): Cleanly zero KV/ring state & telemetry counters after pre-READY graph warmup.
+    void warmup_reset_kv(void* stream = nullptr) {
+        if (g_ != nullptr && st_.max_cells > 0) qsa_state_zero(st_, *g_, stream);
+        ms_draft = 0.0;
+        ms_prefill = 0.0;
+        ms_src = 0.0;
+        n_src = 0;
+        rounds = 0;
+    }
     /// The first cell whose K/V the draft layer can still read: the window's start for this prompt, and never below
     /// the KVA floor (cells built from approximated rows are not read, so they are not built either).
     int64_t first_needed() const {
@@ -382,6 +402,10 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    uint64_t dense_bytes_ = 0;
+    uint64_t dense4_bytes_ = 0;
+    uint64_t experts_total_bytes_ = 0;
+    uint64_t dhead_bytes_ = 0;
     bool native_experts_ = false;
 #if defined(STRATA_HAVE_Q4S)
     bool q4s_experts_ = false;
@@ -396,6 +420,7 @@ private:
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;
+    StrataSubstrateContext* ext_substrate_ = nullptr;
     bool dhead_plain_ = false;               ///< the subset is the main head's rows as gathered (no Q4_0 copy, no repack)
     void* state_arena_ = nullptr;
     QsaState st_;

@@ -307,6 +307,22 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+
+/// Thread-local override applied during `session_bytes` / `session_init` so Elastic batch slot sessions can be carved
+/// with their own `kv_resident` window (and optional shared RoPE table) while the main session remains SGF.
+class SessionBuildScope {
+public:
+    SessionBuildScope(bool allow_sgf, int64_t kv_resident, const QsaState* share_rope_ext = nullptr);
+    ~SessionBuildScope();
+    SessionBuildScope(const SessionBuildScope&) = delete;
+    SessionBuildScope& operator=(const SessionBuildScope&) = delete;
+private:
+    int prev_sgf_;
+    int64_t prev_kv_res_;
+    const QsaState* prev_share_rope_;
+};
+const QsaState* session_build_share_rope();
+bool session_in_build_scope();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
@@ -374,9 +390,17 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// Layer 3 (T35): Restore process-wide KV host byte counter and register an adopted SgfLayerState copy inside this DLL.
+void qsa_set_kv_host_bytes(uint64_t bytes);
+SgfLayerState* qsa_register_adopted_sgf(const SgfLayerState& src);
+/// Layer 3 (T38): Release pinned host KV/step/pos allocations owned by a transient QsaState (e.g. MtpDrafter::~MtpDrafter).
+void qsa_state_release_host(QsaState& st);
 /// Grow a streamed INT8 state on a quiescent device. Its graph-visible table stays put.
 // Only a refused new allocation is recoverable. The old mapping then remains authoritative.
 bool qsa_grow_host(QsaState& st, const ModelGeometry& g, int64_t cells, bool* no_memory = nullptr);
+/// Shrink a streamed INT8 state's pinned host KV down to `floor_cells` (rounded up to `page_size`) while
+/// updating `st.host.live` in place so pre-captured batch CUDA graphs remain valid.
+bool qsa_shrink_host(QsaState& st, const ModelGeometry& g, int64_t floor_cells);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

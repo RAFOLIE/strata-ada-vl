@@ -33,6 +33,8 @@
 #include <string>
 #include <vector>
 
+struct StrataWeightRefPod;
+
 namespace strata::core {
 
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
@@ -135,6 +137,17 @@ public:
     /// Skip shape-only tensors whose quantized data is loaded separately.
     static bool index_shape_only(const std::string& pack_dir, std::set<std::string>& out, std::string& err);
 
+    /// Layer 2 (T34): Bind a read-only shared-memory mirror of `<pack_dir>/dense.bin` (file_id 0)
+    /// so `load()` and `read_bf16_host()` stream directly from RAM with zero disk I/O.
+    void set_shm_dense_view(const uint8_t* ptr, uint64_t bytes) {
+        shm_dense_ptr_ = ptr;
+        shm_dense_bytes_ = ptr != nullptr ? bytes : 0;
+    }
+
+    /// Layer 3 (T35): Export/adopt tensor table metadata as pure-C POD entries across DLL hot-swap.
+    void export_pod_entries(std::vector<StrataWeightRefPod>& out) const;
+    void adopt_pod_entries(const std::string& pack_dir, const StrataWeightRefPod* entries, uint32_t count);
+
     /// Load every tensor in `<pack_dir>/index.txt` into `arena_base`.
     ///
     /// `arena_bytes` MUST be at least `pool_bytes`; the loader checks rather than trusting the caller,
@@ -163,6 +176,8 @@ private:
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;
+    const uint8_t* shm_dense_ptr_ = nullptr;
+    uint64_t shm_dense_bytes_ = 0;
 };
 
 }  // namespace strata::core

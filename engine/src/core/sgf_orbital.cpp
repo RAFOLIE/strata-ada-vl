@@ -2941,6 +2941,29 @@ struct SgfOrbitalMemory::Impl {
                                                      size_t max_query_tokens) const {
         if (prompt_tokens == nullptr || prompt_len == 0 || max_query_tokens == 0) return {};
 
+        auto trim_ws = [](std::string_view sv) -> std::string_view {
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+                sv.remove_prefix(1);
+            while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+                sv.remove_suffix(1);
+            return sv;
+        };
+        auto to_lower_ascii = [](std::string_view sv) -> std::string {
+            std::string s(sv);
+            for (char& ch : s) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            return s;
+        };
+        auto is_trailing_pad = [&](int32_t tok) -> bool {
+            if (tok == im_end_id_ || tok == eos_id_) return true;
+            if (decoder_ || !vocab_.empty()) {
+                const std::string p = decode_tokens_locked(&tok, 1);
+                if (p == "\n" || p == "\r\n" || p == " " || p == "<|im_end|>" || p == "<|endoftext|>") return true;
+            }
+            return false;
+        };
+
         size_t end = prompt_len;
         // 1) Strip trailing assistant turn header if chat markers are known
         if (im_start_id_ >= 0) {
@@ -2957,25 +2980,214 @@ struct SgfOrbitalMemory::Impl {
             }
         }
         // Strip trailing im_end / eos / whitespace tokens
-        while (end > 0) {
-            if (prompt_tokens[end - 1] == im_end_id_ || prompt_tokens[end - 1] == eos_id_) {
-                --end;
-                continue;
-            }
-            if (decoder_ || !vocab_.empty()) {
-                std::string p = decode_tokens_locked(prompt_tokens + (end - 1), 1);
-                if (p == "\n" || p == "\r\n" || p == " " || p == "<|im_end|>" || p == "<|endoftext|>") {
-                    --end;
-                    continue;
-                }
-            }
-            break;
+        while (end > 0 && is_trailing_pad(prompt_tokens[end - 1])) {
+            --end;
         }
         if (end == 0) end = prompt_len;
 
-        // 2) Locate the start of the active user turn within max_query_tokens
+        // 2) Locate the start of the active turn within max_query_tokens (or merge parallel tool blocks + user query)
         size_t start = (end > max_query_tokens) ? (end - max_query_tokens) : 0;
         if (im_start_id_ >= 0) {
+            // Find the role of the immediately active block (may be > max_query_tokens back if a tool output is long).
+            const size_t role_scan_lo = (end > std::max<size_t>(max_query_tokens * 16, 4096))
+                                            ? (end - std::max<size_t>(max_query_tokens * 16, 4096))
+                                            : 0;
+            size_t last_im_start = SIZE_MAX;
+            for (size_t i = end; i > role_scan_lo; --i) {
+                if (prompt_tokens[i - 1] == im_start_id_) {
+                    last_im_start = i - 1;
+                    break;
+                }
+            }
+
+            auto parse_role_and_body = [&](size_t im_pos, size_t blk_end, std::string& role_out,
+                                           size_t& body_start_out, size_t& body_end_out) {
+                role_out.clear();
+                body_start_out = std::min(im_pos + 1, blk_end);
+                body_end_out = blk_end;
+                while (body_end_out > body_start_out && is_trailing_pad(prompt_tokens[body_end_out - 1])) {
+                    --body_end_out;
+                }
+                if (body_start_out >= body_end_out) return;
+                const size_t hdr_n = std::min<size_t>(4, body_end_out - body_start_out);
+                const std::string hdr = decode_tokens_locked(prompt_tokens + body_start_out, hdr_n);
+                const std::string low = to_lower_ascii(trim_ws(hdr));
+                auto starts_with_role = [&](std::string_view r) {
+                    if (low.size() < r.size() || low.compare(0, r.size(), r) != 0) return false;
+                    if (low.size() == r.size()) return true;
+                    const char next = low[r.size()];
+                    return next == '\n' || next == '\r' || next == ' ' || next == '\t' || next == '<';
+                };
+                if (starts_with_role("tool")) role_out = "tool";
+                else if (starts_with_role("user")) role_out = "user";
+                else if (starts_with_role("assistant")) role_out = "assistant";
+                else if (starts_with_role("system")) role_out = "system";
+
+                if (!role_out.empty() && body_start_out < body_end_out) {
+                    // Advance past the role piece(s) and optional newline
+                    size_t p = body_start_out;
+                    std::string acc;
+                    while (p < body_end_out && p < body_start_out + 4) {
+                        acc += decode_tokens_locked(prompt_tokens + p, 1);
+                        ++p;
+                        if (to_lower_ascii(trim_ws(acc)).rfind(role_out, 0) == 0 && acc.size() >= role_out.size()) {
+                            break;
+                        }
+                    }
+                    if (p < body_end_out) {
+                        const std::string nl = decode_tokens_locked(prompt_tokens + p, 1);
+                        if (nl == "\n" || nl == "\r\n" || nl == " ") ++p;
+                    }
+                    body_start_out = std::min(p, body_end_out);
+                }
+            };
+
+            std::string last_role;
+            size_t last_body_start = 0, last_body_end = end;
+            if (last_im_start != SIZE_MAX) {
+                parse_role_and_body(last_im_start, end, last_role, last_body_start, last_body_end);
+            }
+
+            if (last_role == "tool") {
+                // Parallel tool response turn: walk backward across consecutive `tool` blocks,
+                // optionally skip the triggering `assistant` tool-call block, and include the recent `user` query.
+                auto clean_block_tokens = [&](size_t b_start, size_t b_end, bool is_tool) -> std::vector<int32_t> {
+                    size_t lo = b_start;
+                    size_t hi = b_end;
+                    if (is_tool && (decoder_ || !vocab_.empty())) {
+                        // Strip leading `<tool_response>` (handles single special token or multi-token BPE split)
+                        const size_t head_lim = std::min<size_t>(hi, lo + 8);
+                        std::string acc;
+                        for (size_t p = lo; p < head_lim; ++p) {
+                            acc += decode_tokens_locked(prompt_tokens + p, 1);
+                            const std::string low = to_lower_ascii(trim_ws(acc));
+                            if (low == "<tool_response>") {
+                                lo = p + 1;
+                                while (lo < hi && is_trailing_pad(prompt_tokens[lo])) ++lo;
+                                break;
+                            }
+                            if (low.size() > 16) break;
+                        }
+                        // Strip trailing `</tool_response>`
+                        const size_t tail_lim = (hi > lo + 8) ? (hi - 8) : lo;
+                        for (size_t p = hi; p > tail_lim; --p) {
+                            const std::string suf = decode_tokens_locked(prompt_tokens + (p - 1), hi - (p - 1));
+                            const std::string low = to_lower_ascii(trim_ws(suf));
+                            if (low == "</tool_response>") {
+                                hi = p - 1;
+                                while (hi > lo && is_trailing_pad(prompt_tokens[hi - 1])) --hi;
+                                break;
+                            }
+                            if (low.size() > 18) break;
+                        }
+                    }
+                    std::vector<int32_t> cleaned;
+                    cleaned.reserve(hi > lo ? hi - lo : 0);
+                    for (size_t p = lo; p < hi; ++p) {
+                        const int32_t t = prompt_tokens[p];
+                        if (t == im_start_id_ || t == im_end_id_ || t == eos_id_) continue;
+                        if (is_tool && (decoder_ || !vocab_.empty())) {
+                            const std::string piece = to_lower_ascii(trim_ws(decode_tokens_locked(&t, 1)));
+                            if (piece == "<tool_response>" || piece == "</tool_response>" ||
+                                piece == "<|im_start|>" || piece == "<|im_end|>") {
+                                continue;
+                            }
+                        }
+                        cleaned.push_back(t);
+                    }
+                    return cleaned;
+                };
+
+                constexpr size_t kMaxToolBlocks = 12;
+                const size_t multi_scan_lo = (end > 16384) ? (end - 16384) : 0;
+                std::vector<std::vector<int32_t>> tool_blocks_rev;
+                std::vector<int32_t> user_block;
+
+                size_t cur_im = last_im_start;
+                size_t cur_end = end;
+                bool skipped_assistant = false;
+                while (cur_im != SIZE_MAX) {
+                    std::string r;
+                    size_t bs = 0, be = cur_end;
+                    parse_role_and_body(cur_im, cur_end, r, bs, be);
+                    if (r == "tool" && !skipped_assistant && tool_blocks_rev.size() < kMaxToolBlocks) {
+                        auto toks = clean_block_tokens(bs, be, true);
+                        if (!toks.empty()) tool_blocks_rev.push_back(std::move(toks));
+                    } else if (r == "assistant" && !skipped_assistant) {
+                        skipped_assistant = true;
+                    } else if (r == "user") {
+                        user_block = clean_block_tokens(bs, be, false);
+                        break;
+                    } else {
+                        break;
+                    }
+                    if (cur_im <= multi_scan_lo) break;
+                    cur_end = cur_im;
+                    size_t prev_im = SIZE_MAX;
+                    for (size_t i = cur_im; i > multi_scan_lo; --i) {
+                        if (prompt_tokens[i - 1] == im_start_id_) {
+                            prev_im = i - 1;
+                            break;
+                        }
+                    }
+                    cur_im = prev_im;
+                }
+
+                // Assemble segments in chronological order: [optional user_block, tool_0, tool_1, ...]
+                std::vector<std::vector<int32_t>> segments;
+                std::vector<bool> seg_is_tool;
+                if (!user_block.empty()) {
+                    segments.push_back(std::move(user_block));
+                    seg_is_tool.push_back(false);
+                }
+                for (auto it = tool_blocks_rev.rbegin(); it != tool_blocks_rev.rend(); ++it) {
+                    segments.push_back(std::move(*it));
+                    seg_is_tool.push_back(true);
+                }
+
+                if (!segments.empty()) {
+                    // Balanced water-filling allocation across user query + all parallel tool blocks
+                    std::vector<size_t> alloc(segments.size(), 0);
+                    size_t rem = max_query_tokens;
+                    while (rem > 0) {
+                        size_t active = 0;
+                        for (size_t k = 0; k < segments.size(); ++k) {
+                            if (alloc[k] < segments[k].size()) ++active;
+                        }
+                        if (active == 0) break;
+                        const size_t share = std::max<size_t>(1, rem / active);
+                        for (size_t k = 0; k < segments.size() && rem > 0; ++k) {
+                            if (alloc[k] >= segments[k].size()) continue;
+                            const size_t take = std::min({share, segments[k].size() - alloc[k], rem});
+                            alloc[k] += take;
+                            rem -= take;
+                        }
+                    }
+
+                    std::vector<int32_t> merged;
+                    merged.reserve(max_query_tokens);
+                    for (size_t k = 0; k < segments.size(); ++k) {
+                        const auto& seg = segments[k];
+                        const size_t take = alloc[k];
+                        if (take == 0) continue;
+                        if (take >= seg.size()) {
+                            merged.insert(merged.end(), seg.begin(), seg.end());
+                        } else if (!seg_is_tool[k]) {
+                            // Triggering user query: keep its tail (most specific question)
+                            merged.insert(merged.end(), seg.end() - static_cast<std::ptrdiff_t>(take), seg.end());
+                        } else {
+                            // Tool output: keep balanced head + tail so both opening header/symbol and final result survive
+                            const size_t head_n = take / 2;
+                            const size_t tail_n = take - head_n;
+                            if (head_n > 0) merged.insert(merged.end(), seg.begin(), seg.begin() + static_cast<std::ptrdiff_t>(head_n));
+                            if (tail_n > 0) merged.insert(merged.end(), seg.end() - static_cast<std::ptrdiff_t>(tail_n), seg.end());
+                        }
+                    }
+                    if (!merged.empty()) return merged;
+                }
+            }
+
+            // Default single-turn user path (exact zero-regression behavior)
             const size_t scan_lo = (end > max_query_tokens + 16) ? (end - max_query_tokens - 16) : 0;
             for (size_t i = end; i > scan_lo; --i) {
                 if (prompt_tokens[i - 1] == im_start_id_) {

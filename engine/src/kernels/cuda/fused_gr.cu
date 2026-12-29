@@ -7833,6 +7833,16 @@ bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1
 #endif
 }
 
+void fused_gr_hc_soa128_register_existing(const void* q8_dev, bool is_up) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (!q8_dev) return;
+    std::lock_guard<std::mutex> lk(hc_soa128_mu());
+    hc_soa128_map()[q8_dev] = is_up ? 2 : 1;
+#else
+    (void) q8_dev; (void) is_up;
+#endif
+}
+
 void fused_gr_hc_soa128_unregister(const void* q8_dev) {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     if (!q8_dev) return;

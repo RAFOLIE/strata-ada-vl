@@ -28,6 +28,7 @@
 #endif
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
+#include "strata/core/substrate_shm.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -104,6 +105,13 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "/proc/me
                            const std::string& cgroup_root = "/sys/fs/cgroup",
                            const std::string& zfs_arcstats = "/proc/spl/kstat/zfs/arcstats");
 
+/// True when `name` matches the strata engine executable name (exact match: "strata.exe" case-insensitively on
+/// Windows, "strata" on Linux/POSIX). Never matches "strata-desktop.exe".
+bool is_strata_engine_exe_name(const char* name);
+
+/// True when another strata engine process (PID != current process) is currently running on this host.
+bool other_strata_engine_running();
+
 /// #4051: wait for the RAM an arena needs to come back.  An engine that was still exiting (or a program that was ending)
 /// holds memory a few seconds longer than its process; loading into that shortfall sent a 60 GiB host into reclaim for
 /// good.  Calls `sample(available)` (false: the RAM cannot be read; the wait ends) every `step_s` seconds, through
@@ -113,6 +121,15 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "/proc/me
 bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
                   const std::function<bool(uint64_t&)>& sample, const std::function<void(double)>& sleep,
                   const std::function<void(double, uint64_t)>& progress, double& waited, uint64_t& available);
+
+/// Auto-wait variant of wait_for_ram (used when STRATA_ARENA_RAM_WAIT_S is not explicitly set):
+/// - If `sibling_running()` is initially false, skips waiting immediately (0 sleeps, waited = 0.0).
+/// - Otherwise stops early once available RAM grows by less than 64 MiB over 4 consecutive steps after the sibling
+///   exits, or over 6 consecutive steps while a sibling remains alive.
+bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
+                  const std::function<bool(uint64_t&)>& sample, const std::function<void(double)>& sleep,
+                  const std::function<void(double, uint64_t)>& progress,
+                  const std::function<bool()>& sibling_running, double& waited, uint64_t& available);
 
 /// Bound a resident budget by RAM and commit capacity after headroom; leave 256 MiB more when clamping.
 /// Pass UINT64_MAX for commit when the platform does not report it.
@@ -784,6 +801,24 @@ public:
     /// it is asked for: the SSD tier, read in place through the OS file cache, with no 30-77 GB experts.bin copy.
     /// With experts.bin present nothing changes.
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// Layer 2 (T34): Zero-copy read-only attach to a live STRSUB01 Windows named shared-memory substrate.
+    /// Serves all 100% experts straight from shared RAM (0 disk I/O) and pins the tail complement in-place
+    /// via cudaHostRegisterReadOnly without allocating or copying a second host buffer.
+    bool attach_shm_substrate(const std::string& shm_name, int64_t n_layers, int64_t n_expert, std::string& err);
+    bool attach_shm_substrate_view(ShmSubstrateView& view, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// Layer 3 (T35): Adopt an already-mapped and already-cudaHostRegisterReadOnly'd L2 SHM view across DLL hot-swaps.
+    bool adopt_shm_substrate_external(const void* raw_base, uint64_t total_bytes, int64_t n_layers, int64_t n_expert,
+                                      void* reg_host, void* reg_dev, uint64_t pin_start, uint64_t pin_len,
+                                      uint32_t r_first, uint32_t r_end, std::string& err);
+    void export_shm_substrate(void*& out_mapping, const void*& out_base, size_t& out_bytes,
+                              void*& out_reg_host, void*& out_reg_dev, uint64_t& out_pin_start,
+                              uint64_t& out_pin_len, uint32_t& out_r_first, uint32_t& out_r_end);
+    bool shm_attached() const { return shm_attached_; }
+    const ShmSubstrateView& shm_view() const { return shm_view_; }
+    const uint8_t* shm_dense_ptr() const { return shm_attached_ ? shm_view_.dense_ptr() : nullptr; }
+    uint64_t shm_dense_bytes() const { return shm_attached_ && shm_view_.valid() ? shm_view_.header()->dense_bytes : 0; }
+    const void* shm_raw_view() const { return shm_attached_ ? shm_view_.raw_base() : nullptr; }
+    uint64_t shm_total_bytes() const { return shm_attached_ ? shm_view_.total_bytes() : 0; }
     /// CS-T: the --native shard (native_experts.txt names the other files beside it); see `open`.
     void set_gguf(const std::string& native) { gguf_ = native; }
     /// STRATA_NUMA_SPLIT: files the engine read at start outside this source (the pack's dense.bin, the MTP head),
@@ -1336,6 +1371,16 @@ private:
     bool unmapped_ = false;   ///< pp-opt: drop_mapping closed the view (base_ stays as the "opened" mark only)
     bool startup_ub_ = false;                 ///< begin_startup_unbuffered: until end_startup_unbuffered
     uint64_t startup_blob_bytes_ = 0, startup_us_ = 0;   ///< the staged reads' counters at its begin (put back at the end)
+    // Layer 2 (T34): Windows WDDM read-only named shared-memory cold weight substrate state.
+    ShmSubstrateView shm_view_;
+    bool shm_attached_ = false;
+    bool shm_external_owned_ = false;
+    void* shm_registered_ptr_ = nullptr;
+    void* shm_registered_dev_ = nullptr;
+    uint64_t shm_pin_start_off_ = 0;
+    uint64_t shm_pin_len_ = 0;
+    uint32_t shm_pin_r_first_ = 0;
+    uint32_t shm_pin_r_end_ = 0;
 };
 
 // ================================ THE RESIDENT ARENA (R2.1) ================================

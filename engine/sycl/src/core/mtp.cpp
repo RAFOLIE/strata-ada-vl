@@ -1508,6 +1508,9 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         if (!fuse_head_gr && !no_multi_gr)
             gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
         // ---- the final mixer and the main model's head
+        const bool sub = dhead_ != nullptr;
+        const int eff_head_type = sub ? dhead_type_ : head_->type();
+        const bool bf16_dhead = (eff_head_type == NativeHead::kGgmlTypeBf16);
         bool b60_head_q8=false;
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -1519,7 +1522,7 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
-                fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+                fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N; if(!bf16_dhead && b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
@@ -1530,7 +1533,7 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
-                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N; if(!bf16_dhead && b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else {
@@ -1540,11 +1543,15 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
                         bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, ss.block.gr,
                         sample_ + t * N, dummy_inj_, cs);
         }
-        if(!b60_head_q8)native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-        const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        const void* eff_head_w = sub ? (const void*) dhead_ : head_->weights();
+        if (bf16_dhead) {
+            bf16_gemv_fp32_mmvf_cols(sample_, static_cast<const uint16_t*>(eff_head_w),
+                                     head_logits_, (int) N, (int) nv, T, cs);
+        } else {
+            if(!b60_head_q8)native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+            native_mmvq(eff_head_type, eff_head_w, xq_, head_logits_, (int) N, (int) nv, T, cs);
+        }
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)

@@ -595,6 +595,26 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+
+  # Layer 3 (T35): Persistent single-CUDA0-context thin host (strata-host.exe) + hot-swappable strata-runtime.dll.
+  # Shares dynamic CUDA::cudart (cudart64_13.dll) so FreeLibrary unloads only the DLL's fatbins while keeping VRAM live.
+  if(WIN32 AND STRATA_ENABLE_CUDA)
+    add_library(strata-runtime SHARED src/program/generate.cpp src/program/runtime_dll_entry.cpp)
+    target_compile_definitions(strata-runtime PRIVATE STRATA_BUILD_RUNTIME_DLL=1)
+    if(MSVC)
+      target_compile_options(strata-runtime PRIVATE /bigobj)
+    endif()
+    target_include_directories(strata-runtime PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata-runtime PRIVATE strata_engine strata_prefill strata_spec CUDA::cudart)
+
+    add_executable(strata-host src/program/host_main.cpp)
+    strata_utf8_manifest(strata-host)
+    if(MSVC)
+      target_link_options(strata-host PRIVATE "LINKER:/STACK:8388608")
+    endif()
+    target_include_directories(strata-host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(strata-host PRIVATE CUDA::cudart)
+  endif()
   if(WIN32 AND STRATA_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
