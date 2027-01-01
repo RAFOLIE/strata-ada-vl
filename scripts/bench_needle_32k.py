@@ -16,9 +16,11 @@ import time
 import urllib.request
 from pathlib import Path
 
-CONTROL_ROOT = Path(r"C:\Users\11272\AppData\Local\Strata\components\control\0.1.78")
+STRATA_ROOT = Path(os.environ.get("STRATA_ROOT") or (Path.home() / "AppData" / "Local" / "Strata"))
+MODELS_DIR = Path(os.environ.get("STRATA_MODELS_DIR", r"D:\models"))
+CONTROL_ROOT = STRATA_ROOT / "components" / "control" / "0.1.78"
 CONTROL_PY = CONTROL_ROOT / "python" / "python.exe"
-BASE_CONFIG = Path(r"F:\strata-backup\20261211_orig\install\strata-qwen4-35b-a3b-ud-q8_k_xl.json")
+BASE_CONFIG = Path(os.environ.get("STRATA_BASE_CONFIG") or (STRATA_ROOT / "install" / "strata-qwen4-35b-a3b-ud-q8_k_xl.json"))
 
 FILLER_SENTENCES = [
     "In modern heterogeneous GPU compute pipelines, scheduler alignment between host callback threads and stream priority queues prevents pipeline bubbles.",
@@ -75,14 +77,14 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg_src = (
-        Path(r"C:\Users\11272\AppData\Local\Strata\install\strata-qwen4-35b-a3b-ud-q8_k_xl.json")
+        STRATA_ROOT / "install" / "strata-qwen4-35b-a3b-ud-q8_k_xl.json"
         if args.use_live_config
         else BASE_CONFIG
     )
     cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
     if args.exe:
         cfg["exe"] = args.exe
-        cfg["lib_dirs"] = [r"C:\Users\11272\AppData\Local\Strata\custom\q4_lite-4090"]
+        cfg["lib_dirs"] = [str(STRATA_ROOT / "custom" / "q4_lite-4090")]
     cfg["port"] = args.port
     cfg["vision"] = None
     cfg["ui_vision_enabled"] = False
@@ -90,7 +92,7 @@ def main() -> int:
         cfg["drafting"] = "dflash2"
         cfg.pop("qwen4_mtp_mode", None)
         cfg.pop("mtp", None)
-        cfg["dflash2_model"] = r"F:\model-strata\dflash2\qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
+        cfg["dflash2_model"] = str(MODELS_DIR / "dflash2" / "qwen4-35b-a3b-dflash2.q4_0-selq4.pack")
     else:
         cfg["drafting"] = "mtp"
         cfg["mtp"] = True

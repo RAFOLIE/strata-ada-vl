@@ -1,24 +1,44 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v11 / `0.1.78-rtx4090-ada-v11`, Engine dev `v13.4`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **3-Layer Hot-Swap Substrate (`strata-substrate.exe` + `strata-host.exe` + `strata-runtime.dll`)**, **Native `FP32xBF16` output head**, **`STRNGR01` persistent self-decaying N-gram**, **1M SGF main conversation + 8-slot Elastic concurrency**, **fused `k=16 + token_alpha` adaptive routing**, **1M fixed-VRAM GPU-Native SGF**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
+> **Pure C++/CUDA Engine Repository** (v13 / `0.1.78-rtx4090-ada-v13`, Engine dev `v13.5 Final`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL` & `UD-Q4_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **3-Layer Hot-Swap Substrate (`strata-substrate.exe` + `strata-host.exe` + `strata-runtime.dll`)**, **Native `FP32xBF16` 4-Row/CTA output head**, **`STRNGR01` persistent self-decaying N-gram with chain-policy gating**, **WDDM solo eager CUDA graph reserve**, **1M SGF main conversation + 8-slot Elastic concurrency**, **fused `k=16 + token_alpha` adaptive routing**, **1M fixed-VRAM GPU-Native SGF**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
 
 ---
 
-## What's New in v11 (`v0.1.78-rtx4090-ada-v11` · Engine `v13.4` · Hot-Swap Substrate + `STRNGR01` N-gram + Native BF16 Head + Elastic 8x)
+## What's New in v13 (`v0.1.78-rtx4090-ada-v13` · Engine `v13.5 Final` · Hot-Swap Substrate + BF16 4-Row/CTA + `STRNGR01` Gating + WDDM Solo Graph Reserve)
 
-`v11` (`v13.4-bf16-native-head`, 70 pure `engine/` files added/updated over `v10 d39a0a690`) introduces the **L1/L2/L3 Hot-Swap Engine Architecture** alongside persistent N-gram speculative drafting, native BF16 output head, and 8-way Elastic concurrency:
+`v13` (`v13.5-solo-opt`) builds directly on the `v13.4` L1/L2/L3 Hot-Swap Substrate release with targeted solo-inference kernel, speculative-gating, and WDDM VRAM admission hardening:
 
-1. **L1/L2/L3 Hot-Swap Substrate Architecture (`strata-substrate.exe` / `strata-host.exe` / `strata-runtime.dll`):**
+1. **Native `FP32xBF16` Output Head 4-Row/CTA `sm_89` Fast Path (`native_bf16.cu`):**
+   - Adds an unrolled `__ldg` `float2` activation + `uint32_t` weight-pair fast path for `BLOCK_SIZE == 256 && !AUX && n_in == 2048` with `NT = 1` specialization for `T = 1` decode.
+   - Auto-gates 4-row-per-CTA dispatch (`mmvf_rows_mode() == 2`, default) strictly to large vocab matrices (`n_out >= 16384`), reducing the 248,320-row LM head from `248,320 -> 62,080` CTAs (`4x` lower L2 activation traffic, `-5%..-18%` Q8 window latency) while preserving full `257`-CTA occupancy across all 40 `256`-row MoE routers on the 128-SM RTX 4090. Verified `0-ULP` (`max |err| = 6.730e-06`) across `STRATA_MMVF_ROWS=0 / default / 1`.
+
+2. **`STRNGR01` Post-MTP Chain Policy & `lookup_size_mask` Gating (`generate.cpp`):**
+   - Routes persistent `STRNGR01` post-MTP chains through `policy.chain()` and `lookup_size_mask`, eliminating unbudgeted runtime lazy CUDA graph captures (`2 -> 0`) and lifting N-gram chain accuracy (`50.6% -> 75.8%` on `Q4_K_XL`, `42.6% -> 71.7%` on `Q8_K_XL`).
+
+3. **WDDM Solo Eager CUDA Graph Reserve (`generate.cpp`):**
+   - Adds a pre-admission `+160 / +256 MiB` reserve before `auto_cache_slots()` on Windows WDDM `--serve` solo profiles so post-warmup `ready_free_vram_mib >= ready_floor_vram_mib` holds without sub-1 GiB WDDM paging cliffs (`L1/L2/L3` prototype verification `100%` PASS; `Q8_K_XL` `R=5` `143.11 tok/s` geomean / `w1 +6.7%`, `Q4_K_XL` `R=5` `245.19 tok/s` geomean / `min_vram 1,055 MiB`, `0` lazy graphs, `0` warnings).
+
+4. **L1/L2/L3 Hot-Swap Substrate Architecture (`strata-substrate.exe` / `strata-host.exe` / `strata-runtime.dll`):**
    - **L1 (`BumpPacker` & `AdmissionLedger`):** Lockstep VRAM packing, 26-graph WDDM capture cap, `STRBAK01` `6.00 GiB` baked GPU cache, and pre-ready CUDA graph warmup.
    - **L2 (`strata-substrate.exe`):** Win32 named shared-memory zero-copy RAM daemon (`STRSUB01` bulk DMA, double-buffered 2x4 MiB pinned ring DMA, `PrefetchVirtualMemory` ReadOnly direct DMA) surviving engine restarts.
-   - **L3 (`strata-host.exe` + `strata-runtime.dll`):** Persistent single-CUDA-context VRAM shell with `SegPool` RAII, millisecond-scale runtime DLL hot-swap, and O(1) reload.
+   - **L3 (`strata-host.exe` + `strata-runtime.dll`):** Persistent single-CUDA-context VRAM shell with `SegPool` RAII, millisecond-scale runtime DLL hot-swap (`~181 ms`), and O(1) reload.
 
-2. **`STRNGR01` Persistent Self-Decaying N-gram (`--ngram-mmap`, `--ngram-update`):**
-   - Mounts a persistent `STRNGR01` N-gram mmap table into the engine (`PersistentNgramStore` / `PersistentNgramSession`) with Win32 named-mutex safety, dual-source `SuffixDrafter` lookup, 35B-verifier rejection decay, `BGEN` passive online learning, and L3 hot-reload hygiene.
+5. **`STRNGR01` Persistent Self-Decaying N-gram (`--ngram-mmap`, `--ngram-update`) & 8-Slot Elastic Concurrency:**
+   - Win32 named-mutex safe persistent mmap drafting, dual-source `SuffixDrafter` lookup, rejection decay, `BGEN` passive online learning, and `1M` SGF main conversation + up to `8` concurrent Elastic subagent slots (`--batch-max-context`, `--batch-kv-resident`).
 
-3. **Native `FP32xBF16` Output Head & 8-Slot Elastic Concurrency:**
-   - Adds native `FP32xBF16` output head support (`native_head.hpp` / `bf16_native_head_test`).
-   - Supports `1M` SGF main conversation with up to `8` concurrent Elastic subagent slots (`--batch-max-context`, `--batch-kv-resident`) and direct-to-slot `BGEN` prefill.
+### Binary Checksums (`v13_5_solo_opt`)
+- `strata.exe` (`44,915,200 B`): `d1e7e32d2b71123cb7ea84caa06fb985beb3f647364fc960f3299f8f6440d898`
+- `strata-host.exe` (`97,792 B`): `2d6e76a321dfc5b98a24ed18442f095498e1072fc149c16205d470b194a8f199`
+- `strata-runtime.dll` (`44,923,904 B`): `b7f0221191a8720101a7028367fb4e6d3745438899b6fa6511c95d453c626209`
+- `strata-substrate.exe` (`109,568 B`): `1e222a1382813b81d0739aa2629c8338bd87e9063dc08d6c25b1fd1bf8e17953`
+- `draft_vocab.bin` (`425,196 B`): `b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91`
+
+---
+
+## Earlier: v11 (`v0.1.78-rtx4090-ada-v11` · Engine `v13.4`) & v12 (`v0.1.78-rtx4090-ada-v12` · Engine `v12.2 Final` on `engine-v12`)
+
+- **v12 (`v0.1.78-rtx4090-ada-v12` on branch `engine-v12`):** Final standalone single-binary release of the `v12.x` line (`46c63f10d`), adding 1M SGF main + 8 concurrent Elastic subagent slots, upstream `0.2.38–0.2.41` backports, and instant startup.
+- **v11 (`v0.1.78-rtx4090-ada-v11`):** Initial `v13.4` release introducing the L1/L2/L3 Hot-Swap Substrate, `STRNGR01` N-gram, and native BF16 output head.
 
 ---
 

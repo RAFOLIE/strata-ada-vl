@@ -11289,6 +11289,11 @@ int main(int argc, char** argv) {
             // L1-GAP01/02/03: Reserve WDDM 26-graph batch pool (B1..B8, 2-row MTP, per-slot {k}/{k,k}) +
             // Solo greedy/sampled variants + 1+B MtpDrafter CUDA Graphs so post-warmup READY VRAM >= floor_mib.
             late_mib += 384 + (o.batch_mtp ? 256 : 96);
+        } else if (wddm_discrete && o.serve) {
+            // Solo serve WDDM eager-graph reserve: Verifier::prepare_all_variants captures dual (greedy bit-plane +
+            // sampled full_head, ~15 graphs) or single (BF16 head, ~8 graphs) + MtpDrafter graphs + prefill uploads.
+            const bool dual_solo_graphs = native_head.loaded() && !native_head.is_bf16();
+            late_mib += dual_solo_graphs ? 256 : 160;
         }
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
@@ -28660,7 +28665,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
-                    if (chain_n > 0 && !chain_fixed && o.lookup_chain > 0) {
+                    // and restricts T + chain_n to lookup_size_mask allowed sizes (zero lazy graph captures).
+                    if (chain_n > 0 && !chain_fixed) {
                         double p_mtp = 1.0;
                         for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);

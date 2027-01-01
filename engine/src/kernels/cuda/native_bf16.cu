@@ -304,6 +304,66 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
     for (int r = 0; r < RPB; ++r)
 #pragma unroll
         for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    bool ran_fast_rows = false;
+    if constexpr (BLOCK_SIZE == 256 && !AUX) {
+        if (n_in == 2048 && o0 + RPB <= n_out) {
+            ran_fast_rows = true;
+            if constexpr (NT <= 4) {
+                float2 xin[NT][4];
+#pragma unroll
+                for (int qq = 0; qq < 4; ++qq)
+#pragma unroll
+                    for (int k = 0; k < NT; ++k)
+                        if (k < n_tok) xin[k][qq] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * 256));
+#pragma unroll
+                for (int qq = 0; qq < 4; ++qq) {
+                    const int pair = t + qq * 256;
+                    uint32_t wv[RPB];
+#pragma unroll
+                    for (int r = 0; r < RPB; ++r)
+                        wv[r] = __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * 2048) + pair);
+#pragma unroll
+                    for (int r = 0; r < RPB; ++r) {
+                        const float w0 = f32_from_bf16((uint16_t) wv[r]);
+                        const float w1 = f32_from_bf16((uint16_t) (wv[r] >> 16));
+#pragma unroll
+                        for (int k = 0; k < NT; ++k) {
+                            if (k < n_tok) {
+                                acc[r][k] = __fmaf_rn(w0, xin[k][qq].x, acc[r][k]);
+                                acc[r][k] = __fmaf_rn(w1, xin[k][qq].y, acc[r][k]);
+                            }
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int qq = 0; qq < 4; ++qq) {
+                    const int pair = t + qq * 256;
+                    float2 in[NT];
+#pragma unroll
+                    for (int k = 0; k < NT; ++k)
+                        if (k < n_tok) in[k] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+                    uint32_t wv[RPB];
+#pragma unroll
+                    for (int r = 0; r < RPB; ++r)
+                        wv[r] = __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * 2048) + pair);
+#pragma unroll
+                    for (int r = 0; r < RPB; ++r) {
+                        const float w0 = f32_from_bf16((uint16_t) wv[r]);
+                        const float w1 = f32_from_bf16((uint16_t) (wv[r] >> 16));
+#pragma unroll
+                        for (int k = 0; k < NT; ++k) {
+                            if (k < n_tok) {
+                                acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
+                                acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!ran_fast_rows) {
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
         float2 in[NT];
 #pragma unroll
@@ -322,6 +382,7 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
                 }
             }
         }
+    }
     }
     if constexpr (TS) {   // S26 STRATA_TSUM=1: the RPB x NT warp sums (both stages) as transposed butterflies, bitwise the same
         constexpr int V = RPB * NT, P = s26ts::pow2_ceil(V);
@@ -384,12 +445,29 @@ void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64
         return;
     }
     if (ts) {
-        if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, true><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
+        if (n_tok == 1) bf16_f32_mmvf_rows_kernel<B, 1, RPB, true><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, 1);
+        else if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, true><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
         else bf16_f32_mmvf_rows_kernel<B, 8, RPB, true><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
         return;
     }
-    if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
+    if (n_tok == 1) bf16_f32_mmvf_rows_kernel<B, 1, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, 1);
+    else if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
     else bf16_f32_mmvf_rows_kernel<B, 8, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
+}
+
+// 0 = off, 1 = all n_out >= 64 (explicit STRATA_MMVF_ROWS=1, includes multi_aux),
+// 2 = auto large-vocab heads only (n_out >= 16384, w_aux == nullptr; keeps 256-row router at 257 CTAs on 128-SM GPUs).
+int mmvf_rows_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_MMVF_ROWS");
+        if (v != nullptr && v[0] != '\0') return v[0] == '1' ? 1 : 0;
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+        return 0;
+#else
+        return strata::qwen_defaults_026() ? 0 : 2;
+#endif
+    }();
+    return mode;
 }
 
 void mmvf_chk_report() {
@@ -1227,8 +1305,8 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         return;
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
-    if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
+    const int rmode = mmvf_rows_mode();
+    if (n_tok <= 8 && ((rmode == 1 && n_out >= 64) || (rmode == 2 && n_out >= 16384))) {   // (the rows kernels hold 1..8 columns; auto mode targets large vocab heads only)
         const int ni = (int) n_in, no = (int) n_out;
         switch (mmvf_block_size(n_in)) {
             case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
@@ -1298,6 +1376,14 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
+    const int rmode = mmvf_rows_mode();
+    if (((rmode == 1 && n_out >= 64) || (rmode == 2 && n_out >= 16384)) && mmvf_block_size(n_in) == 256) {
+        launch_rows<256>(x, n_in, w, y, n_out, (int) n_in, (int) n_out, 1, st);
+        const cudaError_t r_rows = cudaGetLastError();
+        if (r_rows != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf rows launch: ") + cudaGetErrorString(r_rows));
+        return;
+    }
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {

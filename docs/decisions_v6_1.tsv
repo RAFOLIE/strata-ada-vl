@@ -1,5 +1,5 @@
 步骤	项目	决策	工作目录	命令或操作	证据（相对实验根目录）	结果
-01	strata-ada-vl v6.1	只核对审计 22–32 行及冻结基线	F:\strata-opt	slice F:/strata-route-ad/runs/v6-audit-20261212/AUDIT_v5_v6.md:22-32 && git rev-parse HEAD && git status --short --branch	before.json	main 477bd70f0945798aaa6b3483cd7d3a1c9ef293b5 干净，排除可选日志及 v7
+01	strata-ada-vl v6.1	只核对审计 22–32 行及冻结基线	F:\strata-opt	slice <RUNS_DIR>/runs/v6-audit-20261212/AUDIT_v5_v6.md:22-32 && git rev-parse HEAD && git status --short --branch	before.json	main 477bd70f0945798aaa6b3483cd7d3a1c9ef293b5 干净，排除可选日志及 v7
 02	strata-ada-vl v6.1	隔离两位作者，保留既有 worktree	F:\strata-opt	git clone -q --local --no-hardlinks --single-branch --branch main --no-tags F:/strata-opt F:/strata-opt/opt-4090/scratch/v6_1/{author12,author3}（分别执行）	cleanup-copies.json	两个独立副本同一基线，原 4 个 worktree 不变
 03	strata-ada-vl v6.1	核验词表、基线归档及冻结文件	F:\strata-opt\opt-4090\scratch\v6_1	python -B -u evidence.py before	before.json, preflight.log, cuda/477bd70/stats.json	词表 b1e1d3a7…cb91，基线 7e182809…f5f6。首次脚本误判 No PTX 文本，修正判断并重验通过，保留 preflight-initial.log
 04	strata-ada-vl v6.1	Fix-1 先回收再重采，保留 2560 MiB	F:\strata-opt	git am opt-4090/scratch/v6_1/patches/one/0001-Reclaim-completed-spill-images-and-idle-pools-before.patch	477bd70-eca7934.diff	6b304a9
