@@ -366,6 +366,9 @@ struct SavedConversation {
     size_t sgf_orbital_bytes = 0;
     int64_t sgf_orbital_ingested = 0;
     int32_t sgf_orbital_turn = 0;
+    bool sgf_mode = false;
+
+    bool is_sgf_conversation() const { return sgf_mode || live.sgf.valid(); }
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -658,15 +661,17 @@ public:
     template<class Token>
 #ifdef STRATA_WITH_LOOP
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
-               uint64_t loop_key = 0) const {
+               uint64_t loop_key = 0, int sgf_filter = -1) const {
 #else
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+               int sgf_filter = -1) const {
 #endif
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
+            if (sgf_filter >= 0 && (e.is_sgf_conversation() != (sgf_filter != 0))) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -687,11 +692,13 @@ public:
     template<class Token>
 #ifdef STRATA_WITH_LOOP
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
-               uint64_t loop_key = 0) const {
+               uint64_t loop_key = 0, int sgf_filter = -1) const {
 #else
-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+               int sgf_filter = -1) const {
 #endif
         for (const auto& e : entries_) {
+            if (sgf_filter >= 0 && (e.is_sgf_conversation() != (sgf_filter != 0))) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -883,9 +890,9 @@ public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
 #ifdef STRATA_WITH_LOOP
-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0, int sgf_filter = -1) {
 #else
-                           std::vector<size_t>* dropped_tokens = nullptr) {
+                           std::vector<size_t>* dropped_tokens = nullptr, int sgf_filter = -1) {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -896,6 +903,7 @@ public:
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
+            if (sgf_filter >= 0 && (e.is_sgf_conversation() != (sgf_filter != 0))) { ++i; continue; }
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -925,9 +933,10 @@ public:
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
-                           uint64_t loop_key = 0) const {
+                           uint64_t loop_key = 0, int sgf_filter = -1) const {
 #else
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           int sgf_filter = -1) const {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -937,6 +946,7 @@ public:
         };
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
+            if (sgf_filter >= 0 && (e.is_sgf_conversation() != (sgf_filter != 0))) continue;
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -1161,24 +1171,50 @@ private:
         if (protect_long && (int64_t) entries_[i].live.ids.size() >= kLongProtectTokens) return false;
         return true;
     }
-    /// Value-aware victim choice: evict the oldest short (< kShortProtectTokens) entry before
-    /// any longer conversation, preserving strict oldest-first order within each tier.
-    /// When `prefer_private` is true, prefers entries with private KV bytes (> 0) before pure shared-prefix entries.
+    /// Value-aware victim choice:
+    /// 1) Evict the oldest short (< kShortProtectTokens) entry first.
+    /// 2) When `prefer_private` is true, prefer entries with private KV bytes (> 0) before pure shared-prefix entries,
+    ///    and within each tier evict < kLongProtectTokens or shorter subagents before the longest >= 16K main trunk.
+    /// 3) Otherwise evict < kLongProtectTokens entries first, then shorter entries while shielding the longest
+    ///    >= kLongProtectTokens main-trunk session in RAM, falling back to oldest evictable when only it remains.
     size_t oldest_evictable_index(bool protect_long, bool prefer_private = false) const {
         for (size_t i = 0; i < entries_.size(); ++i)
             if (evictable_entry(i, protect_long) && (int64_t) entries_[i].live.ids.size() < kShortProtectTokens)
                 return i;
-        if (prefer_private) {
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (evictable_entry(i, protect_long) && entries_[i].kv_private_bytes() > 0)
-                    return i;
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (evictable_entry(i, protect_long) && entries_[i].private_bytes() > 0)
-                    return i;
+        size_t longest_idx = SIZE_MAX;
+        int64_t longest_len = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (!evictable_entry(i, protect_long)) continue;
+            const int64_t len = (int64_t) entries_[i].live.ids.size();
+            if (len >= kLongProtectTokens && len >= longest_len) {
+                longest_len = len;
+                longest_idx = i;
+            }
         }
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (evictable_entry(i, protect_long)) return i;
-        return SIZE_MAX;
+        auto pick_by_tier = [&](auto filter) -> size_t {
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (filter(i) && (int64_t) entries_[i].live.ids.size() < kLongProtectTokens)
+                    return i;
+            if (longest_idx != SIZE_MAX) {
+                for (size_t i = 0; i < entries_.size(); ++i)
+                    if (filter(i) && i != longest_idx && (int64_t) entries_[i].live.ids.size() < longest_len)
+                        return i;
+            }
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (filter(i)) return i;
+            return SIZE_MAX;
+        };
+        if (prefer_private) {
+            if (const size_t i = pick_by_tier([&](size_t k) {
+                    return evictable_entry(k, protect_long) && entries_[k].kv_private_bytes() > 0;
+                }); i != SIZE_MAX)
+                return i;
+            if (const size_t i = pick_by_tier([&](size_t k) {
+                    return evictable_entry(k, protect_long) && entries_[k].private_bytes() > 0;
+                }); i != SIZE_MAX)
+                return i;
+        }
+        return pick_by_tier([&](size_t k) { return evictable_entry(k, protect_long); });
     }
     // evict_oldest() without handing the memory back (make_room's loop)
     bool drop_oldest(bool protect_long = false, bool prefer_private = false) {

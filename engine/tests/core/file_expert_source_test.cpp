@@ -195,8 +195,8 @@ void test_native_variable_layout() {
     using namespace strata::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
-    constexpr int64_t embedding = 2560;
-    constexpr int64_t feed_forward = 640;
+    constexpr int64_t embedding = strata::kernels::cpu::H;
+    constexpr int64_t feed_forward = strata::kernels::cpu::FF;
     TempDirectory dir;
 
     NativeFmt first_fmt, second_fmt;
@@ -400,6 +400,54 @@ void test_wait_for_ram() {
     slept = 0;
     require(!wait_for_ram(40 * GiB, 20.0, 0.25, 5.0, [](uint64_t&) { return false; }, sleeper, note, waited, avail) && slept == 0,
             "an unreadable RAM was waited for");
+
+    // T29: exact process name match (never match strata-desktop.exe)
+#if defined(_WIN32)
+    require(is_strata_engine_exe_name("strata.exe") && is_strata_engine_exe_name("STRATA.EXE") &&
+                is_strata_engine_exe_name("Strata.Exe"),
+            "strata.exe was not recognized case-insensitively");
+    require(!is_strata_engine_exe_name("strata-desktop.exe") && !is_strata_engine_exe_name("strata.exe.bak") &&
+                !is_strata_engine_exe_name("my-strata.exe") && !is_strata_engine_exe_name("") &&
+                !is_strata_engine_exe_name(nullptr),
+            "non-engine executable name was misclassified as strata.exe");
+#else
+    require(is_strata_engine_exe_name("strata") && is_strata_engine_exe_name("strata\n"),
+            "strata comm was not recognized");
+    require(!is_strata_engine_exe_name("strata-desktop") && !is_strata_engine_exe_name("strata.exe") &&
+                !is_strata_engine_exe_name("") && !is_strata_engine_exe_name(nullptr),
+            "non-engine comm was misclassified as strata");
+#endif
+
+    // T29 (1): auto mode with sibling_alive == false skips waiting immediately (0 sleeps, 0 notes)
+    slept = noted = 0;
+    require(!wait_for_ram(40 * GiB, 20.0, 0.25, 5.0, [](uint64_t& a) { a = 35 * GiB; return true; },
+                          sleeper, note, []() { return false; }, waited, avail) &&
+                waited == 0.0 && slept == 0 && noted == 0 && avail == 35 * GiB,
+            "auto wait slept when no sibling engine was running");
+
+    // T29 (2): auto mode with sibling_alive == true and steady RAM release succeeds immediately on reaching need
+    reads = 0;
+    slept = noted = 0;
+    require(wait_for_ram(40 * GiB, 20.0, 0.25, 5.0,
+                         [&](uint64_t& a) { a = 30 * GiB + static_cast<uint64_t>(reads++) * (2 * GiB); return true; },
+                         sleeper, note, []() { return true; }, waited, avail) &&
+                slept == 5 && waited == 1.25 && avail == 40 * GiB,
+            "auto wait did not succeed when sibling steadily freed RAM");
+
+    // T29 (3a): sibling exits and RAM stays stagnant -> early stop after 4 steps (1.0 s), never 20.0 s
+    int sib_checks = 0;
+    slept = noted = 0;
+    require(!wait_for_ram(40 * GiB, 20.0, 0.25, 5.0, [](uint64_t& a) { a = 35 * GiB; return true; },
+                          sleeper, note, [&]() { return sib_checks++ == 0; }, waited, avail) &&
+                slept == 4 && waited == 1.0 && avail == 35 * GiB,
+            "auto wait did not plateau-stop at 1.0 s after sibling exited");
+
+    // T29 (3b): sibling stays alive but RAM stays stagnant -> early stop after 6 steps (1.5 s)
+    slept = noted = 0;
+    require(!wait_for_ram(40 * GiB, 20.0, 0.25, 5.0, [](uint64_t& a) { a = 35 * GiB; return true; },
+                          sleeper, note, []() { return true; }, waited, avail) &&
+                slept == 6 && waited == 1.5 && avail == 35 * GiB,
+            "auto wait did not plateau-stop at 1.5 s when sibling held RAM steady");
 }
 
 // #1250: when the page-locked complement is registered in steps, and what a meminfo reading says

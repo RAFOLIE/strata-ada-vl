@@ -356,6 +356,7 @@ public:
         std::filesystem::path file;
         uint64_t bytes = 0;
         bool cvec = false;
+        bool sgf_mode = false;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -378,6 +379,7 @@ public:
         std::vector<int32_t> ids;
         std::vector<ConversationImageKey> imgs;
         bool cvec = false;
+        bool sgf_mode = false;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -483,8 +485,9 @@ public:
     /// writes an immutable ref-counted `prefix-<base_id>.base` (if needed) + compact `conv-<serial>.delta`.
     /// False (with `error`) when the tier is off, the image is larger than the whole tier, or the write failed;
     /// nothing of this call is then left on the disk. The file is written outside the lock, under a reserved budget.
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
-        if (try_put_delta(image, id, error, serial_out)) return true;
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
+        if (try_put_delta(image, id, error, serial_out, write_opts)) return true;
         // If delta mode was eligible and failed for a hard I/O or cap error (error non-empty), propagate failure;
         // if no shared prefix matched (error empty), fall through to legacy full STRSESS session write.
         if (!error.empty()) return false;
@@ -500,7 +503,7 @@ public:
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
+        const bool ok = session_file_write(f.string(), image, id, written, error, write_opts);
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
@@ -508,9 +511,9 @@ public:
         Entry e;
         if (ok) {
 #ifdef STRATA_WITH_LOOP
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
+            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.sgf_mode = image.is_sgf_conversation(); e.loop_key = image.loop_key;
 #else
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
+            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.sgf_mode = image.is_sgf_conversation();
 #endif
             e.live = stub(image.live);
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
@@ -540,14 +543,16 @@ public:
     template <class Token>
 #ifdef STRATA_WITH_LOOP
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                  bool cvec, uint64_t loop_key = 0) const {
+                                  bool cvec, uint64_t loop_key = 0, int sgf_filter = -1) const {
 #else
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+                                  bool cvec, int sgf_filter = -1) const {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         ConversationCache::Match m;
         for (size_t i = entries_.size(); i-- > 0;) {
             const Entry& e = entries_[i];
+            if (sgf_filter >= 0 && (e.sgf_mode != (sgf_filter != 0))) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -826,7 +831,7 @@ private:
     /// Layer 2 delta spill attempt: returns true on success; returns false with `error` empty to fall back to
     /// standard STRSESS write, or false with `error` non-empty on a real cap/I/O error.
     bool try_put_delta(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
-                       uint64_t* serial_out) {
+                       uint64_t* serial_out, const SessionWriteOptions& write_opts) {
         error.clear();
         if (!image.stage_images.empty() || image.kv.empty() || image.live.ids.empty()) return false;
         int64_t align = 0;
@@ -898,7 +903,7 @@ private:
                 f = ns_.delta_file_for(serial);
             }
             size_t written = 0;
-            const bool ok = spill_delta_file_write(f.string(), image, base_spec, id, written, error);
+            const bool ok = spill_delta_file_write(f.string(), image, base_spec, id, written, error, write_opts);
             if (!ok) {
                 std::error_code ec;
                 std::filesystem::remove(f, ec);
@@ -984,8 +989,8 @@ private:
         }
         spec.base_id = base_id;
         size_t base_written = 0, delta_written = 0;
-        bool ok = spill_base_file_write(base_f.string(), image, spec, id, base_written, error);
-        if (ok) ok = spill_delta_file_write(delta_f.string(), image, spec, id, delta_written, error);
+        bool ok = spill_base_file_write(base_f.string(), image, spec, id, base_written, error, write_opts);
+        if (ok) ok = spill_delta_file_write(delta_f.string(), image, spec, id, delta_written, error, write_opts);
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(delta_f, ec);
@@ -1043,6 +1048,7 @@ private:
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
         const size_t n = e.live.ids.size();
+        if (e.sgf_mode != image.is_sgf_conversation()) return false;
 #ifdef STRATA_WITH_LOOP
         if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
 #else

@@ -1131,10 +1131,38 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     return true;
 }
 
+namespace {
+void prefetch_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+    if (data == nullptr || rows == nullptr || n == 0 || rb == 0) return;
+#if defined(_WIN32)
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    ranges.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        WIN32_MEMORY_RANGE_ENTRY e;
+        e.VirtualAddress = (PVOID) (data + (size_t) rows[i] * rb);
+        e.NumberOfBytes = rb;
+        ranges.push_back(e);
+    }
+    if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+#else
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+        (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+    }
+#endif
+}
+}  // namespace
+
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+        prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES, rows, n);
+    }
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {
@@ -1191,25 +1219,7 @@ bool PleTable::issue_batch_raw(const uint32_t* rows, size_t n_tokens, uint8_t* o
     }
     if (impl_->data == nullptr) return false;
     if (g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-#if defined(_WIN32)
-        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-        ranges.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            WIN32_MEMORY_RANGE_ENTRY e;
-            e.VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
-            e.NumberOfBytes = impl_->rb;
-            ranges.push_back(e);
-        }
-        if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
-#else
-        for (size_t i = 0; i < n; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
-#endif
+        prefetch_raw_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n);
     }
     impl_->batch_pending = true;
     return true;

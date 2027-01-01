@@ -1,10 +1,33 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v10 / `0.1.78-rtx4090-ada-v10`, Engine dev `v12` `d39a0a690`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **fused `k=16 + token_alpha` adaptive routing & doorbell compaction**, **1M fixed-VRAM GPU-Native SGF (`--kv-mode sgf --sgf-preset agent --sgf-orbital on --sgfq on`) with `40K` lossless coding anchor, sparse rollback snapshots, anchor overlap dedup, and 3-layer `{2,5,8}` AVX2 SGFq semantic recall**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
+> **Pure C++/CUDA Engine Repository** (v12 / `0.1.78-rtx4090-ada-v12`, Engine dev `v12.2 Final` `46c63f10d`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **100% lossless Qwen4-35B-A3B `UD-Q8_K_XL`** at **`1M` context (`1048576` + YaRN 4x) / `128K` output** with **1M SGF Main Conversation + up to 8 Concurrent Elastic Subagent Slots**, **upstream `0.2.38–0.2.41` stability/speed backports**, **fused `k=16 + token_alpha` adaptive routing & doorbell compaction**, **1M fixed-VRAM GPU-Native SGF (`--kv-mode sgf --sgf-preset agent --sgf-orbital on --sgfq on`) with `40K` lossless coding anchor, sparse rollback snapshots, anchor overlap dedup, and 3-layer `{2,5,8}` AVX2 SGFq semantic recall**, **official 2026-12-07 MTP**, **40.96 GB BF16 Engram PLE**, and **zero-defect / on-policy distilled DFlash2**.
 
 ---
 
-## What's New in v10 (`v0.1.78-rtx4090-ada-v10` · Engine `v12` `d39a0a690` · 1M SGF Agent + 3-Layer AVX2 SGFq, Fused `k=16` Router & 5-Domain Formal Verification)
+## What's New in v12 (`v0.1.78-rtx4090-ada-v12` · Engine `v12.2 Final` `46c63f10d` · 1M SGF Main + 8-Slot Elastic Subagents & 0.2.41 Backports)
+
+`v12` (`46c63f10d`, 28 pure `engine/` files added/updated over `v10 d39a0a690`, concluding the standalone single-binary `v12.x` line prior to the `v13` hot-swap substrate architecture) adds multi-agent hybrid concurrency, upstream reliability backports, and instant cold-start behavior:
+
+1. **1M SGF Main Conversation + Up to 8 Concurrent Elastic Subagent Slots (`T25–T28`, `T31` · `1a9702cbe`, `4531a572a`, `46c63f10d`):**
+   - Adds `--batch-max-context` and Windows CUDA parallel defaults so a 1M SGF main conversation can coexist with up to 8 short-context Elastic subagent slots without KV spill interference.
+   - Feeds `direct_slot_ids` to `on_chunk` during direct-to-slot `BGEN` prefill (`46c63f10d`), serializes SGF SSD spill saves with main-session shielding (`T25`), and closes the SGF host FSM with parallel tool-query merging (`T26`).
+
+2. **Upstream `0.2.38–0.2.41` Stability & Speed Backports (`T30` · `cbb32108a`):**
+   - Backports `verify_bitplane_state` (`verify_bitplane_state_test`), `lm_stage_plan` (`lm_stage_plan_test`), conversation spill heartbeats, and `kv_stream` fixes.
+
+3. **Instant Startup (`T29` · `b53e646e3`):**
+   - Skips the futile 20-second startup RAM wait when no sibling engine process is exiting.
+
+4. **Repository & Script Desensitization:**
+   - Replaces hardcoded local user/model paths in `scripts/` and historical `docs/decisions_*.tsv` logs with portable environment variables and placeholders.
+
+### Binary Checksums (`v12_2_final_46c63f10d`)
+- `strata.exe` (`44,495,360 B`): `5C25624F759BD0CC96E4580745FABE68EB048411C60087EE0D09832E15ADAD1F`
+- `draft_vocab.bin` (`425,196 B`): `B1E1D3A7A9E4BF862DCD5923CE661FB59BBD07907E594DF5CF86A62AC235CB91`
+
+---
+
+## Earlier Highlights (v10: `v0.1.78-rtx4090-ada-v10` · Engine `v12` `d39a0a690` · 1M SGF Agent + 3-Layer AVX2 SGFq, Fused `k=16` Router & 5-Domain Formal Verification)
 
 `v10` (`d39a0a690`, 39 pure `engine/` files over `v9 8900537b7`, `+4,381 / -252` lines) preserves **100% 0-ULP default compatibility** on `--kv-mode elastic --expert-topk 8 --moe-norm-mode stock` (`248,320` FP32 logits **`0` bit diffs**) and `--sgfq off` (**`0` bit diffs** vs omitted) while maturing GPU-Native 1M SGF (`--kv-mode sgf`) from experimental WIP to a formally verified 1M coding/long-context engine alongside `sm_89` fused `k=16` MTP speedups:
 

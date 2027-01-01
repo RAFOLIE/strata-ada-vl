@@ -1404,6 +1404,69 @@ static void test_t16_format_antihijack_var_chain_and_multi_value() {
     std::printf("  PASS Test 10: format anti-hijack, SGFq 6-index rescue, 3-step var chain & 3-mirror preservation verified!\n");
 }
 
+// -----------------------------------------------------------------------------
+// Test 11 (T26): Parallel multi-tool query token extraction & wrapper stripping
+// -----------------------------------------------------------------------------
+void test_parallel_tool_query_extraction() {
+    std::printf("[Test 11] Parallel tool query merge & wrapper stripping (T26)...\n");
+    TestTokenizer tok;
+
+    // Construct a ChatML prompt with:
+    //   user turn (TARGET_MODULE_ALPHA)
+    //   assistant turn with 3 parallel <tool_call> entries
+    //   3 consecutive <|im_start|>tool turns carrying SYM_ONE, SYM_TWO, SYM_THREE inside <tool_response>...</tool_response>
+    //   trailing <|im_start|>assistant\n
+    std::string prompt;
+    prompt += "<|im_start|>system\nYou are an engineering agent.<|im_end|>\n";
+    prompt += "<|im_start|>user\nInspect TARGET_MODULE_ALPHA across all three subsystems and verify invariants.<|im_end|>\n";
+    prompt += "<|im_start|>assistant\n<tool_call>read_file(a)</tool_call><tool_call>read_file(b)</tool_call><tool_call>read_file(c)</tool_call><|im_end|>\n";
+    prompt += "<|im_start|>tool\n<tool_response>\nFile a: SYM_ONE initialized at offset 16. ";
+    for (int i = 0; i < 12; ++i) prompt += "detail_alpha_line ";
+    prompt += "status_one_ok\n</tool_response><|im_end|>\n";
+    prompt += "<|im_start|>tool\n<tool_response>\nFile b: SYM_TWO validated with guard 32. ";
+    for (int i = 0; i < 12; ++i) prompt += "detail_beta_line ";
+    prompt += "status_two_ok\n</tool_response><|im_end|>\n";
+    prompt += "<|im_start|>tool\n<tool_response>\nFile c: SYM_THREE finalized at offset 64. ";
+    for (int i = 0; i < 12; ++i) prompt += "detail_gamma_line ";
+    prompt += "status_three_ok\n</tool_response><|im_end|>\n";
+    prompt += "<|im_start|>assistant\n";
+
+    auto ids = tok.encode(prompt);
+    SgfOrbitalMemory mem;
+    mem.set_vocab(tok.vocab(), false);
+
+    // Tight budget (96 tokens) smaller than combined tool outputs so balanced water-filling is exercised
+    auto qtoks = mem.extract_query_tokens(ids.data(), ids.size(), 96);
+    CHECK(!qtoks.empty() && qtoks.size() <= 96);
+    const std::string qtxt = tok.decode(qtoks.data(), qtoks.size());
+
+    CHECK(qtxt.find("TARGET_MODULE_ALPHA") != std::string::npos);
+    CHECK(qtxt.find("SYM_ONE") != std::string::npos);
+    CHECK(qtxt.find("SYM_TWO") != std::string::npos);
+    CHECK(qtxt.find("SYM_THREE") != std::string::npos);
+    CHECK(qtxt.find("<|im_start|>") == std::string::npos);
+    CHECK(qtxt.find("<|im_end|>") == std::string::npos);
+    CHECK(qtxt.find("<tool_response>") == std::string::npos);
+    CHECK(qtxt.find("</tool_response>") == std::string::npos);
+    CHECK(qtxt.find("<tool_call>") == std::string::npos);
+
+    // Ordinary single-turn user prompt keeps exact zero-regression behavior
+    const std::string user_only =
+        "<|im_start|>system\nSystem.<|im_end|>\n"
+        "<|im_start|>user\nExplain ONLY_USER_SYMBOL in detail.<|im_end|>\n"
+        "<|im_start|>assistant\n";
+    auto uids = tok.encode(user_only);
+    mem.set_vocab(tok.vocab(), false);
+    auto uq = mem.extract_query_tokens(uids.data(), uids.size(), 64);
+    const std::string utxt = tok.decode(uq.data(), uq.size());
+    CHECK(utxt.find("ONLY_USER_SYMBOL") != std::string::npos);
+    CHECK(utxt.find("<|im_start|>") == std::string::npos);
+    CHECK(utxt.find("System.") == std::string::npos);
+
+    std::printf("  PASS Test 11: merged user + 3 parallel tool outputs (%zu toks) with zero protocol wrapper noise!\n",
+                qtoks.size());
+}
+
 }  // namespace
 
 int main() {
@@ -1418,6 +1481,7 @@ int main() {
     test_distractor_suppression_precision();
     test_real_codebase_512k_1m_regression();
     test_t16_format_antihijack_var_chain_and_multi_value();
-    std::printf("\nALL SGF ORBITAL WHITEBOX TESTS PASSED (10/10).\n");
+    test_parallel_tool_query_extraction();
+    std::printf("\nALL SGF ORBITAL WHITEBOX TESTS PASSED (11/11).\n");
     return 0;
 }

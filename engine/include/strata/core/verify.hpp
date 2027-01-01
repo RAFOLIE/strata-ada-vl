@@ -28,6 +28,7 @@
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/verify_bitplane_state.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -562,6 +563,10 @@ public:
     /// window), as one line; empty when off.
     std::string profile_report();
     /// STRATA_VERIFY_PROFILE: the same stage split, one line per window size T (bench: with STRATA_SPEC_T_CYCLE). Resets.
+    /// T31: When main session is SGF and Elastic batch slots are enabled, call before init() with slot_max_ctx
+    /// so Verifier allocates the Elastic QSA selection/attention workspace alongside the SGF main session.
+    void set_batch_max_cells(int64_t cells) { batch_max_cells_ = cells > 0 ? cells : 0; }
+
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
@@ -571,6 +576,7 @@ private:
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    int64_t batch_max_cells_ = 0;          ///< T31: Elastic batch slot max_cells when main session is SGF
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
@@ -716,7 +722,8 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_ = false;     ///< current record_window ran vhead_bitplane_argmax directly into m_out_
+    bool last_rec_bitplane_ = false;      ///< most recent record_window ran vhead_bitplane_argmax directly into m_out_
+    VerifyBitplaneState bp_state_;        ///< per-captured-graph bit-plane state (#10774)
     static constexpr int kGraphVarCount = 4;   ///< bit 0: long-context QSA select; bit 1: full-logits in-graph head
     int graph_variant(int64_t pos0, int T) const;
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when bitplane skipped it

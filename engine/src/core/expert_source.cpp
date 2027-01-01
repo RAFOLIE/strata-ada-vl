@@ -60,6 +60,7 @@
 #define NOMINMAX   // std::numeric_limits<T>::max() below
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include "strata/platform/commit.hpp"   // after windows.h: it keeps WIN32_LEAN_AND_MEAN
 #else
@@ -146,6 +147,72 @@ bool pin_depends_on_reclaim(uint64_t free_now, uint64_t bytes, uint64_t reserve)
     return bytes > 0 && free_now < bytes + reserve;
 }
 
+bool is_strata_engine_exe_name(const char* name) {
+    if (name == nullptr) return false;
+#if defined(_WIN32)
+    static constexpr const char kTarget[] = "strata.exe";
+    constexpr size_t kLen = sizeof(kTarget) - 1;
+    size_t i = 0;
+    for (; i < kLen && name[i] != '\0'; ++i) {
+        unsigned char c = static_cast<unsigned char>(name[i]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (static_cast<char>(c) != kTarget[i]) return false;
+    }
+    return i == kLen && name[i] == '\0';
+#else
+    size_t len = std::strlen(name);
+    while (len > 0 && (name[len - 1] == '\n' || name[len - 1] == '\r')) --len;
+    return len == 6 && std::memcmp(name, "strata", 6) == 0;
+#endif
+}
+
+bool other_strata_engine_running() {
+#if defined(_WIN32)
+    const DWORD self = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID != self) {
+                char exe[MAX_PATH]{};
+                size_t i = 0;
+                for (; i + 1 < MAX_PATH && pe.szExeFile[i] != L'\0'; ++i) {
+                    const wchar_t wc = pe.szExeFile[i];
+                    exe[i] = (wc >= 0 && wc < 128) ? static_cast<char>(wc) : '?';
+                }
+                exe[i] = '\0';
+                if (is_strata_engine_exe_name(exe)) {
+                    found = true;
+                    break;
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+#elif defined(__linux__)
+    const long self = static_cast<long>(getpid());
+    std::error_code ec;
+    for (const auto& ent : std::filesystem::directory_iterator("/proc", ec)) {
+        if (ec) break;
+        const std::string fname = ent.path().filename().string();
+        if (fname.empty() || fname[0] < '0' || fname[0] > '9') continue;
+        char* end = nullptr;
+        const long pid = std::strtol(fname.c_str(), &end, 10);
+        if (end == fname.c_str() || *end != '\0' || pid <= 0 || pid == self) continue;
+        std::ifstream in(ent.path() / "comm");
+        std::string comm;
+        if (std::getline(in, comm) && is_strata_engine_exe_name(comm.c_str())) return true;
+    }
+    return false;
+#else
+    return false;
+#endif
+}
+
 bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
                   const std::function<bool(uint64_t&)>& sample, const std::function<void(double)>& sleep,
                   const std::function<void(double, uint64_t)>& progress, double& waited, uint64_t& available) {
@@ -160,6 +227,42 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
         sleep(step_s);
         waited += step_s;
         if (!sample(available)) return false;
+    }
+    return available >= need;
+}
+
+bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
+                  const std::function<bool(uint64_t&)>& sample, const std::function<void(double)>& sleep,
+                  const std::function<void(double, uint64_t)>& progress,
+                  const std::function<bool()>& sibling_running, double& waited, uint64_t& available) {
+    waited = 0.0;
+    if (!sample(available)) return false;
+    if (available >= need) return true;
+    if (max_wait_s <= 0.0) return false;
+    if (!sibling_running || !sibling_running()) return false;
+
+    constexpr uint64_t kGrowthThreshold = 64ull << 20;
+    uint64_t plateau_base = available;
+    int stagnant_steps = 0;
+    double next_note = 0.0;
+    while (available < need && waited < max_wait_s) {
+        if (progress && waited >= next_note) {
+            progress(waited, available);
+            next_note = waited + note_s;
+        }
+        sleep(step_s);
+        waited += step_s;
+        if (!sample(available)) return false;
+        if (available >= need) return true;
+        const bool sibling_alive = sibling_running();
+        if (available > plateau_base && (available - plateau_base) >= kGrowthThreshold) {
+            plateau_base = available;
+            stagnant_steps = 0;
+        } else {
+            ++stagnant_steps;
+        }
+        const int limit_steps = sibling_alive ? 6 : 4;
+        if (stagnant_steps >= limit_steps) break;
     }
     return available >= need;
 }
@@ -6830,25 +6933,37 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             // seconds (0 loads at once, as before this wait).  Still short after it (and after the give-back below): the caller's
             // --mmap-experts fallback (#4846) when it asked for one, otherwise the load goes on and only warns.
             double wait_s = 20.0;
+            bool wait_explicit = false;
             if (const char* w = std::getenv("STRATA_ARENA_RAM_WAIT_S"); w != nullptr && w[0] != '\0') {
                 char* end = nullptr;
                 const double v = std::strtod(w, &end);
-                if (end != w && *end == '\0' && v >= 0.0 && v <= 3600.0) wait_s = v;
+                if (end != w && *end == '\0' && v >= 0.0 && v <= 3600.0) {
+                    wait_s = v;
+                    wait_explicit = true;
+                }
             }
             double waited = 0.0;
             uint64_t avail = hm.available;
             if (wait_s > 0.0) {
-                const bool came = detail::wait_for_ram(
-                    need, wait_s, 0.25, 5.0,
-                    [](uint64_t& a) { detail::HostMemory h; if (!detail::host_available_memory(h)) return false; a = h.available; return true; },
-                    [](double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); },
-                    [&](double w, uint64_t a) {
-                        std::fprintf(stderr, "strata generate: the expert arena needs %.2f GiB of RAM%s and %.2f GiB is "
-                                             "available; waiting up to %.0f s for it (another engine still exiting?) - "
-                                             "%.0f s so far (STRATA_ARENA_RAM_WAIT_S changes this)\n",
-                                     (double) need / gib, keep_note, (double) a / gib, wait_s, w);
-                    },
-                    waited, avail);
+                const auto sample_fn = [](uint64_t& a) {
+                    detail::HostMemory h;
+                    if (!detail::host_available_memory(h)) return false;
+                    a = h.available;
+                    return true;
+                };
+                const auto sleep_fn = [](double s) {
+                    std::this_thread::sleep_for(std::chrono::duration<double>(s));
+                };
+                const auto note_fn = [&](double w, uint64_t a) {
+                    std::fprintf(stderr, "strata generate: the expert arena needs %.2f GiB of RAM%s and %.2f GiB is "
+                                         "available; waiting up to %.0f s for it (another engine still exiting?) - "
+                                         "%.0f s so far (STRATA_ARENA_RAM_WAIT_S changes this)\n",
+                                 (double) need / gib, keep_note, (double) a / gib, wait_s, w);
+                };
+                const bool came = wait_explicit
+                    ? detail::wait_for_ram(need, wait_s, 0.25, 5.0, sample_fn, sleep_fn, note_fn, waited, avail)
+                    : detail::wait_for_ram(need, wait_s, 0.25, 5.0, sample_fn, sleep_fn, note_fn,
+                                           detail::other_strata_engine_running, waited, avail);
                 if (came)
                     std::fprintf(stderr, "strata generate: %.2f GiB of RAM is available now (after %.1f s): loading the "
                                          "expert arena\n", (double) avail / gib, waited);

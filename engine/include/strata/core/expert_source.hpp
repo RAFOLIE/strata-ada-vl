@@ -104,6 +104,13 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "/proc/me
                            const std::string& cgroup_root = "/sys/fs/cgroup",
                            const std::string& zfs_arcstats = "/proc/spl/kstat/zfs/arcstats");
 
+/// True when `name` matches the strata engine executable name (exact match: "strata.exe" case-insensitively on
+/// Windows, "strata" on Linux/POSIX). Never matches "strata-desktop.exe".
+bool is_strata_engine_exe_name(const char* name);
+
+/// True when another strata engine process (PID != current process) is currently running on this host.
+bool other_strata_engine_running();
+
 /// #4051: wait for the RAM an arena needs to come back.  An engine that was still exiting (or a program that was ending)
 /// holds memory a few seconds longer than its process; loading into that shortfall sent a 60 GiB host into reclaim for
 /// good.  Calls `sample(available)` (false: the RAM cannot be read; the wait ends) every `step_s` seconds, through
@@ -113,6 +120,15 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "/proc/me
 bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
                   const std::function<bool(uint64_t&)>& sample, const std::function<void(double)>& sleep,
                   const std::function<void(double, uint64_t)>& progress, double& waited, uint64_t& available);
+
+/// Auto-wait variant of wait_for_ram (used when STRATA_ARENA_RAM_WAIT_S is not explicitly set):
+/// - If `sibling_running()` is initially false, skips waiting immediately (0 sleeps, waited = 0.0).
+/// - Otherwise stops early once available RAM grows by less than 64 MiB over 4 consecutive steps after the sibling
+///   exits, or over 6 consecutive steps while a sibling remains alive.
+bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
+                  const std::function<bool(uint64_t&)>& sample, const std::function<void(double)>& sleep,
+                  const std::function<void(double, uint64_t)>& progress,
+                  const std::function<bool()>& sibling_running, double& waited, uint64_t& available);
 
 /// Bound a resident budget by RAM and commit capacity after headroom; leave 256 MiB more when clamping.
 /// Pass UINT64_MAX for commit when the platform does not report it.

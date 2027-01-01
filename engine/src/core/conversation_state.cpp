@@ -890,6 +890,18 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
         const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
         if (!conversation_kv_part_sizes(*draft, g, dupto, false, l.max_kv_bytes.back(), error)) return false;
     }
+    if (is_sgf_session(ss)) {
+        l.max_sgf_layers = layers;
+        uint64_t max_dev = 0;
+        for (size_t j = 0; j < layers; ++j) {
+            if (const auto* sgf = owned(ss, j).sgf) max_dev = std::max(max_dev, sgf->dev_bytes);
+        }
+        constexpr uint64_t kMaxLayer = uint64_t(128) << 20;
+        const uint64_t with_margin = max_dev > kMaxLayer - 65536 ? kMaxLayer : max_dev + 65536;
+        l.max_sgf_layer_bytes = std::max<uint64_t>(with_margin, uint64_t(1) << 20);
+    } else {
+        l.max_sgf_layers = 0;
+    }
     limits = std::move(l);
     return true;
 }

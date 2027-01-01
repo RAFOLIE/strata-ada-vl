@@ -848,6 +848,194 @@ int main() {
         }
         fs::remove_all(droot, ec);
     }
+
+    // T25: SGF sparse snapshot SSD spill round-trip (0-draft STRSESS, 1-draft STRSESS, and 1-draft SPDLT1 delta)
+    {
+        const fs::path sgf_root = root / "t25-sgf";
+        fs::remove_all(sgf_root, ec);
+        const SessionFileIdentity sgf_id{0x53474601ull, 0x1201ull};
+        auto make_sgf_snap = [](int64_t logical_pos, int n_layers, uint8_t seed) {
+            SgfSessionSnapshot snap;
+            snap.logical_pos = logical_pos;
+            snap.layers.resize((size_t) n_layers);
+            for (int j = 0; j < n_layers; ++j) {
+                auto& ls = snap.layers[(size_t) j];
+                ls.host_n_anchor = 4096 + j;
+                ls.host_n_gist = 512 + j * 3;
+                ls.host_n_recalled = 128 + j;
+                ls.host_n_window = 2048 + j * 5;
+                ls.host_total_seen = logical_pos;
+                ls.host_merges = 100 + j * 7;
+                ls.host_absorbs = 12 + j;
+                ls.expected_dev_bytes = uint64_t(48) << 20;
+                ls.raw_bytes.resize(4096 + (size_t) j * 137);
+                for (size_t k = 0; k < ls.raw_bytes.size(); ++k)
+                    ls.raw_bytes[k] = (uint8_t) ((seed + j * 31 + k * 13) & 0xFF);
+            }
+            return snap;
+        };
+        auto sgf_equal = [](const SgfSessionSnapshot& a, const SgfSessionSnapshot& b) {
+            if (a.logical_pos != b.logical_pos || a.layers.size() != b.layers.size()) return false;
+            for (size_t j = 0; j < a.layers.size(); ++j) {
+                const auto& x = a.layers[j];
+                const auto& y = b.layers[j];
+                if (x.host_n_anchor != y.host_n_anchor || x.host_n_gist != y.host_n_gist ||
+                    x.host_n_recalled != y.host_n_recalled || x.host_n_window != y.host_n_window ||
+                    x.host_total_seen != y.host_total_seen || x.host_merges != y.host_merges ||
+                    x.host_absorbs != y.host_absorbs || x.expected_dev_bytes != y.expected_dev_bytes ||
+                    x.raw_bytes != y.raw_bytes)
+                    return false;
+            }
+            return true;
+        };
+        auto make_sgf_conv = [&](int n_tokens, int n_draft_kv, uint8_t seed) {
+            SavedConversation s;
+            s.geometry = {2048, 40, 4, 128, 16, 32, 4, 8192, 4096, 16, 2, 256, 4, 64, 1, 1, 256, 512};
+            s.layer_lo = 0;
+            s.layer_hi = 40;
+            s.cvec = true;
+            s.live.ids.resize((size_t) n_tokens);
+            for (int i = 0; i < n_tokens; ++i) s.live.ids[(size_t) i] = 1000 + i;
+            s.live.gdn.assign(16384, seed);
+            s.live.ple.assign(512, (uint8_t) (seed ^ 0x55));
+            s.live.sgf = make_sgf_snap(n_tokens, 10, seed);
+            ConversationCheckpoint cp;
+            cp.ids.assign(s.live.ids.begin(), s.live.ids.begin() + (n_tokens / 2));
+            cp.gdn.assign(16384, (uint8_t) (seed + 1));
+            cp.ple.assign(512, (uint8_t) (seed + 2));
+            cp.sgf = make_sgf_snap(n_tokens / 2, 10, (uint8_t) (seed + 9));
+            s.checkpoints.push_back(std::move(cp));
+            if (n_draft_kv > 0) {
+                ConversationKv d;
+                d.format = 2; d.cells = n_tokens; d.heads = 2; d.head_dim = 256; d.page_size = 64;
+                d.k.resize((size_t) n_tokens * 64, (uint8_t) (seed + 3));
+                d.v.resize((size_t) n_tokens * 64, (uint8_t) (seed + 4));
+                s.kv.push_back(std::move(d));
+            }
+            return s;
+        };
+
+        ConversationSpill sp;
+        std::string e;
+        check(sp.open(sgf_root, uint64_t(128) << 20, e), "t25-sgf: open spill tier");
+        for (int n_draft : {0, 1}) {
+            SavedConversation orig = make_sgf_conv(1024, n_draft, (uint8_t) (0x20 + n_draft * 7));
+            uint64_t ser = 0;
+            check(sp.put(orig, sgf_id, e, &ser) && ser != 0, "t25-sgf: spill SGF conversation to SSD");
+            SessionReadLimits lim;
+            lim.max_tokens = 2048;
+            lim.max_checkpoints = 2;
+            lim.max_kv_layers = 11;
+            lim.max_state_bytes = {16384, 512, 0, 0, 0};
+            lim.max_kv_bytes.assign(11, {uint64_t(1) << 20, uint64_t(1) << 20, 4096, 4096, 4096});
+            lim.max_sgf_layers = 10;
+            lim.max_sgf_layer_bytes = uint64_t(64) << 20;
+            SavedConversation back;
+            check(sp.take_serial(ser, sgf_id, lim, back, e), "t25-sgf: restore SGF conversation from SSD within limits");
+            check(back.live.sgf.valid() && back.live.sgf.layers.size() == 10 &&
+                  sgf_equal(orig.live.sgf, back.live.sgf),
+                  "t25-sgf: live SgfSessionSnapshot (10 layers, counters & raw_bytes) matches byte-for-byte");
+            check(back.checkpoints.size() == 1 && back.checkpoints[0].sgf.valid() &&
+                  sgf_equal(orig.checkpoints[0].sgf, back.checkpoints[0].sgf),
+                  "t25-sgf: checkpoint SgfSessionSnapshot matches byte-for-byte");
+            check(back.kv.size() == (size_t) n_draft, "t25-sgf: draft KV layer count preserved");
+            struct FakeState { int64_t host_cells = 2048; } draft_st;
+            struct FakeSess { int qsa_ord0 = 0, qsa_alloc = 10; FakeState qsa_states[10]; } fake_ss;
+            check(conversation_restore_backed(back, fake_ss, n_draft ? &draft_st : nullptr, e),
+                  "t25-sgf: restored SGF conversation passes conversation_restore_backed");
+        }
+        // Verify SGF layer cap & raw_bytes cap reject oversized SGF files safely
+        {
+            SavedConversation orig = make_sgf_conv(1024, 1, 0x77);
+            const fs::path p = sgf_root / "cap-test.session";
+            size_t wbytes = 0, rbytes = 0;
+            check(session_file_write(p.string(), orig, sgf_id, wbytes, e), "t25-sgf: write direct session file");
+            SessionReadLimits bad_layers;
+            bad_layers.max_sgf_layers = 9;
+            SavedConversation dummy;
+            check(!session_file_read(p.string(), sgf_id, dummy, rbytes, e, bad_layers),
+                  "t25-sgf: rejects SGF file exceeding max_sgf_layers");
+            SessionReadLimits bad_raw;
+            bad_raw.max_sgf_layers = 10;
+            bad_raw.max_sgf_layer_bytes = 2048;
+            check(!session_file_read(p.string(), sgf_id, dummy, rbytes, e, bad_raw),
+                  "t25-sgf: rejects SGF layer raw_bytes exceeding max_sgf_layer_bytes");
+        }
+        sp.close();
+        fs::remove_all(sgf_root, ec);
+    }
+
+    // T25: Main long session shield against short & medium subagent evictions
+    {
+        auto make_sized = [](int32_t tag, size_t n_toks, size_t payload_bytes) {
+            SavedConversation s;
+            s.live.ids.resize(n_toks);
+            for (size_t i = 0; i < n_toks; ++i) s.live.ids[i] = tag * 100000 + (int32_t) i;
+            s.live.gdn.resize(payload_bytes, (uint8_t) (tag & 0xFF));
+            s.cvec = true;
+            return s;
+        };
+        const SavedConversation main_sample = make_sized(1, 48000, 1u << 20);
+        const SavedConversation sub_sample = make_sized(2, 4000, 1u << 20);
+        // Fixed capacity fits main (48K) + 2 short (4K) sessions; putting 4 short sessions forces 2 evictions.
+        const size_t cap_bytes = main_sample.bytes() + 2 * sub_sample.bytes() + 65536;
+        ConversationCache cache(cap_bytes, 3);
+        std::vector<size_t> evicted_lens;
+        cache.set_evict_sink([&](SavedConversation&& victim) {
+            evicted_lens.push_back(victim.live.ids.size());
+        });
+        uint64_t main_serial = 0;
+        check(cache.put(make_sized(1, 48000, 1u << 20), 0, &main_serial) && main_serial != 0,
+              "t25-shield: park 48K main trunk session");
+        for (int i = 0; i < 4; ++i) {
+            check(cache.put(make_sized(10 + i, 4000, 1u << 20)), "t25-shield: park 4K subagent session");
+        }
+        check(cache.find(main_serial) != nullptr,
+              "t25-shield: 48K main trunk session stays resident in RAM across 4 short subagents");
+        check(evicted_lens.size() == 2 &&
+              std::all_of(evicted_lens.begin(), evicted_lens.end(), [](size_t n) { return n == 4000; }),
+              "t25-shield: all evicted sessions sent to evict_sink are 4K short subagents");
+
+        // Medium subagents (12K, between 8K and 16K) also evict before the 48K main trunk session!
+        evicted_lens.clear();
+        for (int i = 0; i < 3; ++i) {
+            check(cache.put(make_sized(30 + i, 12000, 1u << 20)), "t25-shield: park 12K medium subagent");
+        }
+        check(cache.find(main_serial) != nullptr,
+              "t25-shield: 48K main trunk session stays resident in RAM across 12K medium subagents");
+        check(!evicted_lens.empty() &&
+              std::all_of(evicted_lens.begin(), evicted_lens.end(), [](size_t n) { return n < 16384; }),
+              "t25-shield: medium/short subagents evict to SSD before 48K main trunk");
+    }
+
+    // T30 (#11116): ConversationSpill::put forwards SessionWriteOptions::progress and phase callbacks
+    {
+        const fs::path cb_root = root / "cb_spill";
+        ConversationSpill sp;
+        std::string e;
+        check(sp.open(cb_root, 128ull << 20, e), "t30-cb: open spill");
+        const SessionFileIdentity cb_id{0x54333000ull, 0x1202ull};
+        SavedConversation img;
+        img.live.ids = {10, 20, 30, 40};
+        img.live.gdn.assign(65536, 0x3A);
+        img.cvec = true;
+        int prog_calls = 0;
+        bool saw_flush = false;
+        bool saw_publish = false;
+        SessionWriteOptions wopts;
+        wopts.progress = [&](uint64_t, uint64_t) { ++prog_calls; };
+        wopts.phase = [&](const char* ph, uint64_t) {
+            if (ph && std::strcmp(ph, "flush") == 0) saw_flush = true;
+            if (ph && std::strcmp(ph, "publish") == 0) saw_publish = true;
+        };
+        uint64_t serial = 0;
+        check(sp.put(img, cb_id, e, &serial, wopts) && serial != 0, "t30-cb: put with write_opts");
+        check(prog_calls > 0, "t30-cb: progress callback invoked during spill put");
+        check(saw_flush && saw_publish, "t30-cb: flush and publish phase callbacks invoked during spill put");
+        sp.close();
+        fs::remove_all(cb_root, ec);
+    }
+
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

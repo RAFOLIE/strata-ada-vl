@@ -74,6 +74,24 @@ public:
     Prefill(const Prefill&) = delete;
     Prefill& operator=(const Prefill&) = delete;
 
+    /// T31: Register an Elastic batch slot template session before bytes_needed() / init() when the primary
+    /// session is SGF so Prefill allocates Elastic selection & KV-streaming staging workspaces for direct-to-slot BGEN.
+    static void set_batch_slot_template(const core::SessionState* slot0);
+
+    /// T31: Temporarily bind Prefill to another SessionState (e.g. an Elastic batch slot) with stream sync.
+    core::SessionState* bind_session(core::SessionState* target);
+
+    class SessionBindScope {
+    public:
+        SessionBindScope(Prefill& pf, core::SessionState* target) : pf_(pf), prev_(pf.bind_session(target)) {}
+        ~SessionBindScope() { (void) pf_.bind_session(prev_); }
+        SessionBindScope(const SessionBindScope&) = delete;
+        SessionBindScope& operator=(const SessionBindScope&) = delete;
+    private:
+        Prefill& pf_;
+        core::SessionState* prev_;
+    };
+
     /// Frees every buffer, stream and event `init` made (as the destructor does) and starts over empty, so `init` can
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.

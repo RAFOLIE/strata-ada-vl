@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/core/lm_stage_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
@@ -1379,6 +1380,7 @@ struct Stager {
     /// it has not issued was skipped and never gets a DMA - the watermark moves to j.  A skipped job is never issued,
     /// so without this a routed job after about a ring's depth of skipped ones waits for `issued` forever.
     void pass(int j) {
+        if (j < 0 || (size_t) j >= jobs.size()) return;
         if (issued.load(std::memory_order_relaxed) < j) {
             issued.store(j, std::memory_order_release);
 #if defined(STRATA_ATOMIC_WAIT)
@@ -1388,6 +1390,7 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
+        if (j < 0 || (size_t) j >= jobs.size()) return nullptr;
         while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
         return buf[j % kRing];
     }
@@ -2003,13 +2006,20 @@ bool kv_stage_copy_pages(const strata::kernels::KvHostPools& stage, int64_t stag
     }
     return true;
 }
+const core::SessionState* g_batch_slot_template = nullptr;
+
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 size_t T, int64_t cap, strata::kernels::KvHostPools& st, bool& compact_out,
                 int64_t& pages_out, bool& ok) {
     st = strata::kernels::KvHostPools{};
     compact_out = false;
     pages_out = 0;
-    const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+    const core::QsaState& q0_raw = ss.qsa_states[ss.qsa_primary()];
+    const bool use_tpl = (q0_raw.sgf != nullptr) && g_batch_slot_template != nullptr &&
+                         g_batch_slot_template->qsa_alloc > 0;
+    const core::QsaState& q0 = use_tpl
+        ? g_batch_slot_template->qsa_states[g_batch_slot_template->qsa_primary()]
+        : q0_raw;
     if (q0.kv_mode != 1) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
@@ -2050,6 +2060,18 @@ Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() {
     clear_taps();
     release();
+}
+
+void Prefill::set_batch_slot_template(const core::SessionState* slot0) {
+    g_batch_slot_template = slot0;
+}
+
+core::SessionState* Prefill::bind_session(core::SessionState* target) {
+    if (!impl_) return nullptr;
+    if (impl_->cs != nullptr) (void) cudaStreamSynchronize(impl_->cs);
+    core::SessionState* prev = impl_->ss;
+    impl_->ss = target;
+    return prev;
 }
 
 void Prefill::set_moe_routing(int active_k, strata::kernels::MoeNormMode norm_mode,
@@ -3031,8 +3053,14 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         (void) cudaGetLastError();
         std::fprintf(stderr, "prefill: STRATA_PLE_COPY_STREAM=1: the upload stream could not be created, the PLE rows go up on the compute stream\n");
     }
-    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
-        const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
+    const core::QsaState& q0_init = ss.qsa_states[ss.qsa_primary()];
+    const core::QsaState* btpl_init = (q0_init.sgf != nullptr && g_batch_slot_template != nullptr &&
+                                       g_batch_slot_template->qsa_alloc > 0)
+        ? &g_batch_slot_template->qsa_states[g_batch_slot_template->qsa_primary()] : nullptr;
+    const bool need_ident = q0_init.kv_mode == 1 || (btpl_init != nullptr && btpl_init->kv_mode == 1);
+    if (need_ident) {   // KV streaming: the staging pool's identity page table
+        const int64_t pages = std::max<int64_t>(q0_init.kv_mode == 1 ? q0_init.n_pages : 0,
+                                                (btpl_init != nullptr && btpl_init->kv_mode == 1) ? btpl_init->n_pages : 0);
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
         if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess ||
@@ -3235,10 +3263,13 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    const bool sgf_on = (q0.sgf != nullptr) || core::sgf_enabled();
-    m.cap = sgf_on ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    m.max_blocks = sgf_on ? 1 : (q0.max_cells / s.idx_block + 2);
-    m.sel_batch = sgf_on ? 1 : sel_batch_for(T, q0, s, m.cap);
+    const bool sgf_only = ((q0.sgf != nullptr) || core::sgf_enabled()) &&
+                          !(g_batch_slot_template != nullptr && g_batch_slot_template->qsa_alloc > 0);
+    const core::QsaState& ws_q0 = (q0.sgf != nullptr && g_batch_slot_template != nullptr && g_batch_slot_template->qsa_alloc > 0)
+        ? g_batch_slot_template->qsa_states[g_batch_slot_template->qsa_primary()] : q0;
+    m.cap = sgf_only ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    m.max_blocks = sgf_only ? 1 : (ws_q0.max_cells / s.idx_block + 2);
+    m.sel_batch = sgf_only ? 1 : sel_batch_for(T, ws_q0, s, m.cap);
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
@@ -4250,10 +4281,13 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    const bool sgf_on = (q0.sgf != nullptr) || core::sgf_enabled();
-    const int64_t cap = sgf_on ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    const int64_t max_blocks = sgf_on ? 1 : (q0.max_cells / s.idx_block + 2);
-    const int64_t sel_b = sgf_on ? 1 : sel_batch_for(T, q0, s, cap);
+    const bool sgf_only = ((q0.sgf != nullptr) || core::sgf_enabled()) &&
+                          !(g_batch_slot_template != nullptr && g_batch_slot_template->qsa_alloc > 0);
+    const core::QsaState& ws_q0 = (q0.sgf != nullptr && g_batch_slot_template != nullptr && g_batch_slot_template->qsa_alloc > 0)
+        ? g_batch_slot_template->qsa_states[g_batch_slot_template->qsa_primary()] : q0;
+    const int64_t cap = sgf_only ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    const int64_t max_blocks = sgf_only ? 1 : (ws_q0.max_cells / s.idx_block + 2);
+    const int64_t sel_b = sgf_only ? 1 : sel_batch_for(T, ws_q0, s, cap);
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, sel_b, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail, K),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
@@ -10322,6 +10356,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 row_w[(size_t) p] = w_h[(size_t) i];
             }
         }
+        // P4-SMALL / MMQ group gather: a fused layer or grouped-MMQ layer holds its open group's staged slots until
+        // the group's launch (`STAGE_GRP` slots). Compute group staging cap before partitioning `ents` into `grps`
+        // (#10724/#10780) so non-resident experts in a single group never exceed half the staging ring.
+        static const bool lm_group_env = [] {
+            const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool group_lm = lm_group_env && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
+        const bool need_grp = fz_l || group_lm;
+        const int stage_n = need_grp ? STAGE_GRP : STAGE;
+        const int max_grp_staged = core::lm_max_grp_staged(MMQ_GROUP, stage_n);
+
         struct Entry { int32_t e, r0, nr; };
         std::vector<Entry> ents;
         for (int32_t e : uniq)
@@ -10334,7 +10380,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             gp.j0 = j;
             gp.r0 = ents[j].r0;
             int32_t nr = 0, maxr = 0;
+            int n_staged = 0;
+            int32_t prev_e = -1;
             while (j < ents.size() && j - gp.j0 < (size_t) MMQ_GROUP && nr + ents[j].nr <= G) {
+                const bool new_staged = (ents[j].e != prev_e) && !resident(ents[j].e);
+                if (need_grp && new_staged && n_staged >= max_grp_staged && j > gp.j0) break;
+                if (new_staged) ++n_staged;
+                prev_e = ents[j].e;
                 nr += ents[j].nr;
                 maxr = std::max(maxr, ents[j].nr);
                 ++j;
@@ -10406,16 +10458,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             else last_ent.back() = j;
             ent_u[j] = last_ent.size() - 1;
         }
-        // P4-SMALL / MMQ group gather: a fused layer or grouped-MMQ layer holds its open group's staged slots until
-        // the group's launch (`STAGE_GRP` slots).
-        static const bool lm_group_env = [] {
-            const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
-        const bool group_lm = lm_group_env && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
-        const bool need_grp = fz_l || group_lm;
-        const int stage_n = need_grp ? STAGE_GRP : STAGE;
-        const size_t ahead = fz_l ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (size_t) STAGE - 1;
+        const size_t ahead = (size_t) core::lm_lookahead(fz_l, stage_n, max_grp_staged);
         int stage_next = 0;
         auto stage_one = [&](size_t u) -> bool {
             const int32_t e = uniq[u];
@@ -10432,8 +10475,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                 ++stats_.experts_dma;
             } else {
+                if (job_of[u] < 0) { err = "prefill (layer-major): unpinned expert has no stager job"; return false; }
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
                 const uint8_t* hb = m.stager->wait(job_of[u]);
+                if (hb == nullptr) { err = "prefill (layer-major): stager returned null buffer"; return false; }
                 cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                 m.stager->issued_one(job_of[u], m.copy);
             }
@@ -10448,8 +10493,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         };
         const size_t mmq_gub = fp16_l ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N), mmq_db = fp16_l ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
         const bool stream_ahead = stream_ahead_enabled();
-        const size_t lookahead = group_lm ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) STAGE - 1);
-        const size_t max_pending = group_lm ? (size_t) (STAGE_GRP - 4) : (size_t) STAGE;
+        const size_t lookahead = (size_t) core::lm_lookahead(need_grp, stage_n, max_grp_staged);
+        const size_t max_pending = group_lm ? (size_t) std::max(1, stage_n - 4) : (size_t) STAGE;
         size_t staged = 0, pending = 0, u = 0;
         const uint8_t* blob_dev = nullptr;
         size_t gi = 0;
@@ -10486,6 +10531,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++staged;
                 }
                 if (stage_of[u] < 0) {
+                    if (!resident(e)) { err = "prefill (layer-major): non-resident expert was not staged"; return false; }
                     blob_dev = m.cache->device_slot(m.host_res[(size_t) l * NEr + e]);
                     ++stats_.experts_resident;
                     ++lm_resident;

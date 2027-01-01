@@ -687,6 +687,38 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.u64(c.used);
 }
 
+constexpr uint64_t kSgfSnapMagic = 0x534746534E415031ull;   // "SGFSNAP1"
+constexpr uint64_t kMaxSgfLayerRawBytes = uint64_t(128) << 20;
+
+bool has_any_sgf(const SavedConversation& s) {
+    if (s.live.sgf.valid()) return true;
+    for (const auto& c : s.checkpoints) if (c.sgf.valid()) return true;
+    return false;
+}
+
+void put_sgf_snapshot(Out& o, const SgfSessionSnapshot& snap) {
+    o.i64(snap.logical_pos);
+    o.u64(snap.layers.size());
+    for (const auto& ls : snap.layers) {
+        o.i64(ls.host_n_anchor);
+        o.i64(ls.host_n_gist);
+        o.i64(ls.host_n_recalled);
+        o.i64(ls.host_n_window);
+        o.i64(ls.host_total_seen);
+        o.i64(ls.host_merges);
+        o.i64(ls.host_absorbs);
+        o.u64(ls.expected_dev_bytes);
+        o.vec(ls.raw_bytes);
+    }
+}
+
+void put_sgf_extension(Out& o, const SavedConversation& s) {
+    o.u64(kSgfSnapMagic);
+    put_sgf_snapshot(o, s.live.sgf);
+    o.u64(s.checkpoints.size());
+    for (const auto& c : s.checkpoints) put_sgf_snapshot(o, c.sgf);
+}
+
 void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
     for (int64_t g : s.geometry) o.i64(g);
     o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
@@ -705,6 +737,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
 #ifdef STRATA_WITH_LOOP
         if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
 #endif
+        if (has_any_sgf(s)) put_sgf_extension(o, s);
         return;
     }
     o.u64(s.kv.size());
@@ -715,6 +748,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
 #ifdef STRATA_WITH_LOOP
     if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
 #endif
+    if (has_any_sgf(s)) put_sgf_extension(o, s);
 }
 
 // ---- parsing: every count is checked against the bytes left and the caller's limits before anything is allocated
@@ -772,6 +806,49 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
+bool get_sgf_snapshot(In& in, SgfSessionSnapshot& snap) {
+    snap = {};
+    if (!in.i64(snap.logical_pos)) return false;
+    uint64_t n_layers = 0;
+    const uint64_t layer_cap = std::min(in.limits.max_sgf_layers, in.limits.max_kv_layers);
+    const uint64_t raw_cap = std::min(in.limits.max_sgf_layer_bytes, kMaxSgfLayerRawBytes);
+    // Each SgfLayerSnapshot encodes 8 * 8-byte scalars + 8-byte raw_bytes count = 72 bytes minimum.
+    if (!in.count(n_layers, 72, layer_cap)) return false;
+    snap.layers.resize((size_t) n_layers);
+    for (auto& ls : snap.layers) {
+        int64_t n_anchor = 0, n_gist = 0, n_recalled = 0, n_window = 0, absorbs = 0;
+        if (!in.i64(n_anchor) || !in.i64(n_gist) || !in.i64(n_recalled) || !in.i64(n_window) ||
+            !in.i64(ls.host_total_seen) || !in.i64(ls.host_merges) || !in.i64(absorbs) ||
+            !in.u64(ls.expected_dev_bytes))
+            return false;
+        if (n_anchor < INT32_MIN || n_anchor > INT32_MAX ||
+            n_gist < INT32_MIN || n_gist > INT32_MAX ||
+            n_recalled < INT32_MIN || n_recalled > INT32_MAX ||
+            n_window < INT32_MIN || n_window > INT32_MAX ||
+            absorbs < INT32_MIN || absorbs > INT32_MAX)
+            return in.fail("invalid SGF layer snapshot counters");
+        ls.host_n_anchor = (int32_t) n_anchor;
+        ls.host_n_gist = (int32_t) n_gist;
+        ls.host_n_recalled = (int32_t) n_recalled;
+        ls.host_n_window = (int32_t) n_window;
+        ls.host_absorbs = (int32_t) absorbs;
+        if (!in.vec(ls.raw_bytes, raw_cap)) return false;
+    }
+    return true;
+}
+
+bool get_sgf_extension(In& in, SavedConversation& s) {
+    if (!get_sgf_snapshot(in, s.live.sgf)) return false;
+    uint64_t n_ckpts = 0;
+    if (!in.u64(n_ckpts)) return false;
+    if (n_ckpts != s.checkpoints.size())
+        return in.fail("SGF extension checkpoint count disagrees with payload");
+    for (auto& c : s.checkpoints) {
+        if (!get_sgf_snapshot(in, c.sgf)) return false;
+    }
+    return true;
+}
+
 bool get_payload(In& in, SavedConversation& s) {
     for (auto& g : s.geometry) if (!in.i64(g)) return false;
     // checked before any state array is read: a file of another geometry allocates nothing
@@ -804,13 +881,26 @@ bool get_payload(In& in, SavedConversation& s) {
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
-    if (in.left == 16) {
-        uint64_t magic = 0, lk = 0;
-        if (!in.u64(magic) || !in.u64(lk)) return false;
-        if (magic != 0x4c4f4f504b455931ull) return in.fail("invalid trailing payload bytes");
-        s.loop_key = lk;
-    }
+    bool saw_loop = false;
 #endif
+    bool saw_sgf = false;
+    while (in.left > 0) {
+        uint64_t magic = 0;
+        if (!in.u64(magic)) return false;
+#ifdef STRATA_WITH_LOOP
+        if (magic == 0x4c4f4f504b455931ull && !saw_loop) {
+            saw_loop = true;
+            if (!in.u64(s.loop_key)) return false;
+            continue;
+        }
+#endif
+        if (magic == kSgfSnapMagic && !saw_sgf) {
+            saw_sgf = true;
+            if (!get_sgf_extension(in, s)) return false;
+            continue;
+        }
+        return in.fail("invalid trailing payload bytes");
+    }
     return true;
 }
 
@@ -1089,6 +1179,16 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     for (uint64_t i = 0; i < l.max_kv_layers; ++i) {
         n = sat_add(n, 7 * 8);
         for (uint64_t b : l.max_kv_bytes[(size_t) i]) n = sat_add(n, sat_add(8, b));
+    }
+#ifdef STRATA_WITH_LOOP
+    n = sat_add(n, 16);
+#endif
+    if (l.max_sgf_layers != open && l.max_sgf_layers > 0) {
+        const uint64_t raw_cap = std::min(l.max_sgf_layer_bytes, kMaxSgfLayerRawBytes);
+        const uint64_t per_layer = sat_add(72, raw_cap);
+        const uint64_t per_snap = sat_add(16, sat_mul(l.max_sgf_layers, per_layer));
+        const uint64_t snaps = sat_add(1, l.max_checkpoints);
+        n = sat_add(n, sat_add(16, sat_mul(snaps, per_snap)));
     }
     return std::min(n, l.max_file_bytes);
 }
@@ -1455,6 +1555,7 @@ void put_delta_payload(Out& o, const SavedConversation& image, const SpillPrefix
             put_buffer_slice(o, *parts[p], keep, total - keep);
         }
     }
+    if (has_any_sgf(image)) put_sgf_extension(o, image);
 }
 
 bool write_spill_file_impl(const std::string& path, const char magic[8], const char end_marker[8],
@@ -1707,6 +1808,12 @@ bool read_delta_impl(const std::string& delta_path, const std::string& base_path
                 }
             }
         }
+        if (in.left > 0) {
+            uint64_t magic = 0;
+            if (!in.u64(magic)) { st.error = in.kind; return false; }
+            if (magic != kSgfSnapMagic) { error = "delta spill: unparsed trailing payload bytes"; return false; }
+            if (!get_sgf_extension(in, parsed)) { st.error = in.kind; return false; }
+        }
         if (in.left != 0) { error = "delta spill: unparsed trailing payload bytes"; return false; }
         uint8_t t[kTrailer];
         if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "delta spill: trailer read error: " + f.error(); return false; }
@@ -1861,6 +1968,12 @@ bool read_delta_impl(const std::string& delta_path, const std::string& base_path
                 return false;
             }
         }
+    }
+    if (in.left > 0) {
+        uint64_t magic = 0;
+        if (!in.u64(magic)) { st.error = in.kind; return false; }
+        if (magic != kSgfSnapMagic) { error = "delta spill: unparsed trailing payload bytes"; return false; }
+        if (!get_sgf_extension(in, parsed)) { st.error = in.kind; return false; }
     }
     if (in.left != 0) { error = "delta spill: unparsed trailing payload bytes"; return false; }
     uint8_t dt[kTrailer];

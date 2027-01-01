@@ -307,6 +307,21 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+
+/// Thread-local override applied during `session_bytes` / `session_init` so Elastic batch slot sessions can be carved
+/// with their own `kv_resident` window (and optional shared RoPE table) while the main session remains SGF.
+class SessionBuildScope {
+public:
+    SessionBuildScope(bool allow_sgf, int64_t kv_resident, const QsaState* share_rope_ext = nullptr);
+    ~SessionBuildScope();
+    SessionBuildScope(const SessionBuildScope&) = delete;
+    SessionBuildScope& operator=(const SessionBuildScope&) = delete;
+private:
+    int prev_sgf_;
+    int64_t prev_kv_res_;
+    const QsaState* prev_share_rope_;
+};
+const QsaState* session_build_share_rope();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the

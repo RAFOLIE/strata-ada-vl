@@ -137,6 +137,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
             const int b = qi[i] / page_size;
+            if (b < 0 || b >= (int) m.n_blocks) continue;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
             const int sl = m.page_table[b];
@@ -144,7 +145,12 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                const int idx = atomicAdd(&s_nmiss, 1);
+                if (idx < (int) m.n_slots) {
+                    m.miss_block[idx] = b;
+                } else {
+                    m.page_table[b] = -1;
+                }
             }
         }
     }
@@ -158,6 +164,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int need = s_nmiss;
     const int ctl_active = m.ctl[kKvCtlActiveSlots];
     const int n = (ctl_active >= RT && ctl_active <= (int) m.n_slots) ? ctl_active : (int) m.n_slots;
+    const int cap_need = need < n ? need : n;
     int sink_b = sink_blocks > 0 ? sink_blocks : 0;
     int rec_b = recency_blocks > 0 ? recency_blocks : 0;
     const bool protect_on = (n > 4096) && (max_block >= n) && (sink_b > 0 || rec_b > 0);
@@ -177,7 +184,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int max_scan = protect_on ? (p1_end + 2 * n) : (3 * n);
     int hand = m.ctl[1], got = 0;
     if (hand < 0 || hand >= n) hand = (hand >= 0) ? (hand % n) : 0;
-    for (int scanned = 0; got < need && scanned < max_scan; scanned += RT) {
+    for (int scanned = 0; got < cap_need && scanned < max_scan; scanned += RT) {
         const bool protect_phase = protect_on && (scanned < p1_end);
         const int j = (int) (((long long) hand + threadIdx.x) % n);
         const bool mine = m.slot_stamp[j] == epoch;
@@ -186,7 +193,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         const bool cand = !mine && !prot && (old_b < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
-        const int want = need - got;
+        const int want = cap_need - got;
         if (threadIdx.x == 0) s_cut = RT;
         __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
@@ -203,8 +210,9 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         __syncthreads();
     }
     // 3. re-point the table; the copy kernel fills the slots (v7 M4 rule: slot_ref stays 1 on insert!)
-    const int placed = got < need ? got : need;
-    for (int k = threadIdx.x; k < need; k += RT) {
+    const int placed = got < cap_need ? got : cap_need;
+    const int recorded = need < (int) m.n_slots ? need : (int) m.n_slots;
+    for (int k = threadIdx.x; k < recorded; k += RT) {
         const int b = m.miss_block[k];
         if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];

@@ -9,7 +9,7 @@ Vetted against benchmark-checklist:
   - Supports --mode mtp | dflash2 | both
   - Prints explicit error count, work done (total decode + prefill tokens), window warmup ms,
     expert cache slots, hit %, draft accept %, and suffix-draft count
-  - Appends structured JSON records to F:\strata-opt\opt-4090\ledger_dual.jsonl
+  - Appends structured JSON records to <REPO_ROOT>/runs/ledger_dual.jsonl
 """
 from __future__ import annotations
 
@@ -27,11 +27,13 @@ import time
 import urllib.request
 from pathlib import Path
 
-CONTROL_ROOT = Path(r"C:\Users\11272\AppData\Local\Strata\components\control\0.1.78")
+STRATA_ROOT = Path(os.environ.get("STRATA_ROOT") or (Path.home() / "AppData" / "Local" / "Strata"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONTROL_ROOT = STRATA_ROOT / "components" / "control" / "0.1.78"
 CONTROL_PY = CONTROL_ROOT / "python" / "python.exe"
-BASE_CONFIG = Path(r"F:\strata-backup\20261211_orig\install\strata-qwen4-35b-a3b-ud-q8_k_xl.json")
-LEDGER_PATH = Path(r"F:\strata-opt\opt-4090\ledger_dual.jsonl")
-RUNS_DIR = Path(r"F:\strata-opt\opt-4090\runs_v2")
+BASE_CONFIG = Path(os.environ.get("STRATA_BASE_CONFIG") or (STRATA_ROOT / "install" / "strata-qwen4-35b-a3b-ud-q8_k_xl.json"))
+LEDGER_PATH = REPO_ROOT / "runs" / "ledger_dual.jsonl"
+RUNS_DIR = REPO_ROOT / "runs" / "runs_v2"
 
 SAMPLING_THINKING = {
     "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
@@ -222,7 +224,7 @@ def run_one_mode(args, drafter: str) -> dict:
     cfg["port"] = args.port
     cfg["vision"] = None
     cfg["ui_vision_enabled"] = False
-    cfg["lib_dirs"] = [r"C:\Users\11272\AppData\Local\Strata\custom\q4_lite-4090"]
+    cfg["lib_dirs"] = [str(STRATA_ROOT / "custom" / "q4_lite-4090")]
 
     if drafter == "dflash2":
         cfg["drafting"] = "dflash2"
@@ -467,7 +469,7 @@ def run_one_mode(args, drafter: str) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
-    ap.add_argument("--exe", default=r"F:\strata-opt\build-4090\strata.exe")
+    ap.add_argument("--exe", default=str(REPO_ROOT / "build-4090" / "strata.exe"))
     ap.add_argument("--mode", choices=["mtp", "dflash2", "both"], default="both")
     ap.add_argument("--port", type=int, default=18083)
     ap.add_argument("--env", action="append", default=[])

@@ -9,15 +9,21 @@ import re
 import subprocess
 import sys
 
-DLL_DIR = r"C:\Users\11272\AppData\Local\Strata\custom\q4_lite-4090"
-DEFAULT_EXE = r"F:\strata-opt\build-4090\strata.exe"
+from pathlib import Path
+
+STRATA_ROOT = Path(os.environ.get("STRATA_ROOT") or (Path.home() / "AppData" / "Local" / "Strata"))
+MODELS_DIR = Path(os.environ.get("STRATA_MODELS_DIR", r"D:\models"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+DLL_DIR = str(STRATA_ROOT / "custom" / "q4_lite-4090")
+DEFAULT_EXE = str(REPO_ROOT / "build-4090" / "strata.exe")
 
 BASE_ARGS = [
-    "--pack", r"F:\model-strata\packs\qwen4-35b-a3b-ud-q8_k_xl",
-    "--native", r"F:\model-strata\models\qwen4-35b-a3b\trunk40-UD-Q8_K_XL.gguf",
-    "--native-dense-gguf", r"F:\model-strata\models\qwen4-35b-a3b\trunk40-UD-Q8_K_XL.gguf",
-    "--ple-gguf", r"F:\model-strata\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
-    "--expert-profile", r"F:\model-strata\models\qwen4-35b-a3b\expert-profile-40x256.bin",
+    "--pack", str(MODELS_DIR / "packs" / "qwen4-35b-a3b-ud-q8_k_xl"),
+    "--native", str(MODELS_DIR / "models" / "qwen4-35b-a3b" / "trunk40-UD-Q8_K_XL.gguf"),
+    "--native-dense-gguf", str(MODELS_DIR / "models" / "qwen4-35b-a3b" / "trunk40-UD-Q8_K_XL.gguf"),
+    "--ple-gguf", str(MODELS_DIR / "models" / "qwen4-35b-a3b" / "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"),
+    "--expert-profile", str(MODELS_DIR / "models" / "qwen4-35b-a3b" / "expert-profile-40x256.bin"),
     "--expert-cache", "auto",
     "--prefill", "8192",
     "--kv", "int8",
@@ -25,21 +31,21 @@ BASE_ARGS = [
     "--kv-resident", "32768",
     "--vram-reserve-mib", "512",
     "--deterministic",
-    "--tokens-file", r"F:\strata-opt\opt-4090\real_prompt_ids.txt",
+    "--tokens-file", str(REPO_ROOT / "real_prompt_ids.txt"),
 ]
 
 MODE_ARGS = {
     "df2": [
         "--draft", "dflash2",
-        "--draft-model", r"F:\model-strata\dflash2\qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+        "--draft-model", str(MODELS_DIR / "dflash2" / "qwen4-35b-a3b-dflash2.q4_0-selq4.pack"),
         "--draft-fallback", "none",
-        "--mtp-draft-vocab", r"F:\model-strata\dflash2\draft_vocab.bin",
+        "--mtp-draft-vocab", str(MODELS_DIR / "dflash2" / "draft_vocab.bin"),
         "--spec", "6",
         "--draft-conf", "0.35",
         "--draft-tap", "block-input",
     ],
     "mtp": [
-        "--mtp", r"F:\model-strata\models\qwen4-35b-a3b\mtp-rt",
+        "--mtp", str(MODELS_DIR / "models" / "qwen4-35b-a3b" / "mtp-rt"),
         "--spec", "3",
         "--spec-min-p", "0.5",
     ],

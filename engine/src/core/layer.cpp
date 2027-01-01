@@ -1308,6 +1308,19 @@ uint64_t qsa_vram_slots_full_bytes(const QsaState* states, int64_t n_states) {
     return n;
 }
 namespace {
+thread_local int g_tls_build_sgf = -1;
+thread_local int64_t g_tls_build_kv_res = -1;
+thread_local const QsaState* g_tls_build_share_rope = nullptr;
+
+bool effective_sgf_enabled() {
+    return g_tls_build_sgf >= 0 ? (g_tls_build_sgf != 0) : sgf_enabled();
+}
+int64_t effective_kv_resident() {
+    return g_tls_build_kv_res >= 0 ? g_tls_build_kv_res : g_kv_resident;
+}
+bool effective_hybrid_elastic() {
+    return g_tls_build_sgf == 0 ? false : g_hybrid_elastic;
+}
 
 /// How one state holds its K/V: `mode` as in QsaState::kv_mode, `slots` VRAM pages of `pages` logical ones.
 struct KvPlan {
@@ -1319,13 +1332,14 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
-    if (sgf_enabled() && ring_cells > 0) {
+    if (effective_sgf_enabled() && ring_cells > 0) {
         // Under --kv-mode sgf, keep the MTP drafter's small VRAM ring even though g_kv_resident == 0.
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }
         return p;
     }
-    if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
+    const int64_t eff_kv_res = effective_kv_resident();
+    if (eff_kv_res <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
     static const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
@@ -1335,7 +1349,7 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
     } else {
         const int64_t res_cells =
-            (g_hybrid_elastic && g_kv_int8 && !g_kv_q4 && !g_kv_hybrid) ? g_hybrid_max_vram : g_kv_resident;
+            (effective_hybrid_elastic() && g_kv_int8 && !g_kv_q4 && !g_kv_hybrid) ? g_hybrid_max_vram : eff_kv_res;
         const int64_t r = (std::max(res_cells, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 1; p.slots = r; }
     }
@@ -1355,6 +1369,19 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
+
+SessionBuildScope::SessionBuildScope(bool allow_sgf, int64_t kv_resident, const QsaState* share_rope_ext)
+    : prev_sgf_(g_tls_build_sgf), prev_kv_res_(g_tls_build_kv_res), prev_share_rope_(g_tls_build_share_rope) {
+    g_tls_build_sgf = allow_sgf ? 1 : 0;
+    g_tls_build_kv_res = kv_resident >= 0 ? kv_resident : 0;
+    g_tls_build_share_rope = share_rope_ext;
+}
+SessionBuildScope::~SessionBuildScope() {
+    g_tls_build_sgf = prev_sgf_;
+    g_tls_build_kv_res = prev_kv_res_;
+    g_tls_build_share_rope = prev_share_rope_;
+}
+const QsaState* session_build_share_rope() { return g_tls_build_share_rope; }
 // The least KV window a streamed session keeps in VRAM (cells): 4096 (was 20480; a window of 4096 and of 8192 gave the same tokens as 20480 with the cache fixed and route tail
 // skip off, 2 requests at 128K, 20K- and 8K-token prompts; setup still writes 32768, fit_start walks 20480 / 8192 / 4096 only on a card that is short).  STRATA_KV_RESIDENT_MIN=N overrides (the
 // selection reads at most idx_top_k + idx_block - 1 cells per row, so a window of a few thousand cells holds it; the pool must hold the blocks of every row of a verify window).
@@ -1455,7 +1482,7 @@ inline uint64_t sgf_align256_u64(uint64_t n) { return (n + 255ull) & ~255ull; }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
-    if (sgf_enabled() && ring_cells <= 0) {
+    if (effective_sgf_enabled() && ring_cells <= 0) {
         const SgfConfig& scfg = sgf_config();
         const auto lay = strata::kernels::SgfLayout::make(
             scfg.preset, scfg.dtype, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, (int) s.n_rot);
@@ -1494,7 +1521,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells, int64_t host_start) {
     const QsaShapes s = qsa_shapes(g);
-    if (sgf_enabled() && ring_cells <= 0) {
+    if (effective_sgf_enabled() && ring_cells <= 0) {
         const SgfConfig& scfg = sgf_config();
         const auto lay = strata::kernels::SgfLayout::make(
             scfg.preset, scfg.dtype, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, (int) s.n_rot);
@@ -1821,8 +1848,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                           hc.data(), hs.data());
         cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
-        st.owns_rope = true;
-        if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
+        st.owns_rope = !sgf_enabled();
+        if (s.n_rot == 64 && !sgf_enabled())   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1); keep analytic RoPE for 1M SGF main!
             strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
@@ -1909,7 +1936,7 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {
     const QsaShapes s = qsa_shapes(g);
-    const bool sgf = sgf_enabled();
+    const bool sgf = effective_sgf_enabled();
     const int64_t cap = sgf ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t score_cells = sgf ? 1 : max_cells;
     const uint64_t scratch_f = sgf ? strata::kernels::sgf_decode_scratch_floats((int) s.n_head, (int) s.head_dim, 1)
@@ -1941,7 +1968,7 @@ uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {
 }
 uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {
     const QsaShapes s = qsa_shapes(g);
-    const bool sgf = sgf_enabled();
+    const bool sgf = effective_sgf_enabled();
     const int64_t cap = sgf ? 1 : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t score_cells = sgf ? 1 : max_cells;
     const uint64_t scratch_f = sgf ? strata::kernels::sgf_decode_scratch_floats((int) s.n_head, (int) s.head_dim, 1)
